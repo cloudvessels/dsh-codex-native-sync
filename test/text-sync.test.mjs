@@ -7,7 +7,7 @@ import {TextOutbox, incomingMessages, persistBinding} from '../packages/codex-br
 import {Ledger, responseItem} from '../packages/codex-bridge/history.mjs';
 const temp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'dsh-text-regression-'));
 const row=p=>JSON.stringify({type:'response_item',payload:p})+'\n';
-test('public text outbox excludes operations, analysis, runtime messages, and injected echoes',()=>{
+test('public text outbox excludes operations, analysis, runtime messages, and injected echoes',async()=>{
  const dir=temp(),source=path.join(dir,'rollout.jsonl');
  fs.writeFileSync(source,row({type:'message',id:'u',role:'user',content:[{type:'input_text',text:'user'}]})+
  row({type:'message',id:'a',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'answer'}]})+
@@ -15,20 +15,20 @@ test('public text outbox excludes operations, analysis, runtime messages, and in
  row({type:'function_call',id:'tool',name:'exec_command',arguments:'secret operation'})+
  row(responseItem({id:'msg_dshlink_'+ 'a'.repeat(52),role:'user',text:'do not echo'}))+
  row({type:'message',id:'runtime',role:'user',content:[{type:'input_text',text:'<environment_context>runtime</environment_context>'}]}));
- const box=new TextOutbox(path.join(dir,'outbox.json'),'thread');box.scan(source);
+ const box=new TextOutbox(path.join(dir,'outbox.json'),'thread');await box.scan(source);
  assert.deepEqual(box.data.pending.map(m=>m.id),['u','a']);
- box.forget(new Set(['u']));const loaded=new TextOutbox(box.file,'thread');loaded.scan(source);
+ box.forget(new Set(['u']));const loaded=new TextOutbox(box.file,'thread');await loaded.scan(source);
  assert.deepEqual(loaded.data.pending.map(m=>m.id),['a']);
 });
-test('an incomplete trailing record is picked up once, after its newline arrives',()=>{
+test('an incomplete trailing record is picked up once, after its newline arrives',async()=>{
  const dir=temp(),source=path.join(dir,'source.jsonl');const body=row({type:'message',id:'next',role:'user',content:[{type:'input_text',text:'complete later'}]});
- fs.writeFileSync(source,body.slice(0,-1));const box=new TextOutbox(path.join(dir,'outbox.json'),'t');box.scan(source);
+ fs.writeFileSync(source,body.slice(0,-1));const box=new TextOutbox(path.join(dir,'outbox.json'),'t');await box.scan(source);
  assert.equal(box.data.pending.length,0);assert.equal(box.data.offset,0);
- fs.appendFileSync(source,'\n');box.scan(source);box.scan(source);assert.equal(box.data.pending.length,1);
+ fs.appendFileSync(source,'\n');await box.scan(source);await box.scan(source);assert.equal(box.data.pending.length,1);
 });
-test('a source that shrinks is stopped instead of silently replayed',()=>{
+test('a source that shrinks is stopped instead of silently replayed',async()=>{
  const dir=temp(),source=path.join(dir,'source.jsonl');fs.writeFileSync(source,row({type:'message',id:'u',role:'user',content:[{type:'input_text',text:'hello'}]}));
- const box=new TextOutbox(path.join(dir,'outbox.json'),'t');box.scan(source);fs.writeFileSync(source,'');assert.throws(()=>box.scan(source),/SOURCE_TRUNCATED/);
+ const box=new TextOutbox(path.join(dir,'outbox.json'),'t');await box.scan(source);fs.writeFileSync(source,'');await assert.rejects(box.scan(source),/SOURCE_TRUNCATED/);
 });
 test('automatic binding survives reload and refuses reassignment or two threads sharing one session',()=>{
  const dir=temp(),file=path.join(dir,'config.json');fs.writeFileSync(file,JSON.stringify({bindings:[]}));

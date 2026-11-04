@@ -15,7 +15,7 @@ test('published proxy passes native bidirectional, pause and migrated restart ch
   write(path.join(home,'config.toml'),'model="gpt-5.1"\nmodel_provider="no_inference"\n[model_providers.no_inference]\nname="Isolated regression"\nbase_url="http://127.0.0.1:1/v1"\nwire_api="responses"\nrequires_openai_auth=false\nsupports_websockets=false\n');
   const sessions=new Map([['dsh-native',{sessionId:'dsh-native',title:'DSH native',cwd:f.dir,messages:[
     {id:'native-u',role:'user',text:'DSH user text',contentTypes:['text']},{id:'native-a',role:'assistant',text:'DSH reply text',contentTypes:['text']}]}]]);
-  const registered=new Map(),routes=[];
+  const registered=new Map(),routes=[];let acknowledgeWithoutWriting=false;
   const server=http.createServer(async(req,res)=>{res.setHeader('content-type','application/json');try{
     assert.equal(req.headers.authorization,'Bearer fixture-token');let text='';for await(const bytes of req)text+=bytes;
     const body=JSON.parse(text||'{}'),url=new URL(req.url,'http://localhost');routes.push(url.pathname);let result;
@@ -24,7 +24,7 @@ test('published proxy passes native bidirectional, pause and migrated restart ch
     else if(url.pathname==='/register'){registered.set(body.threadId,body.sessionId);result=body;}
     else if(url.pathname==='/ensure'){const sid=registered.get(body.threadId)??'codexhist-'+body.threadId;registered.set(body.threadId,sid);
       if(!sessions.has(sid))sessions.set(sid,{sessionId:sid,title:body.title,cwd:body.cwd,messages:[]});result={sessionId:sid};}
-    else if(url.pathname==='/append'){const row=sessions.get(body.sessionId);for(const message of body.messages){const id='shared-chat-'+hash(body.source+'\0'+message.id);if(!row.messages.some(m=>m.id===id))row.messages.push({...message,id});}result={ok:true};}
+    else if(url.pathname==='/append'){const row=sessions.get(body.sessionId);if(!acknowledgeWithoutWriting)for(const message of body.messages){const id='shared-chat-'+hash(body.source+'\0'+message.id);if(!row.messages.some(m=>m.id===id))row.messages.push({...message,id});}result={ok:true};}
     else throw Error('Unexpected route '+url.pathname);
     res.end(JSON.stringify(result));
   }catch(error){res.statusCode=409;res.end(JSON.stringify({error:error.message}));}});
@@ -40,11 +40,23 @@ test('published proxy passes native bidirectional, pause and migrated restart ch
   client=await start();
   await until(()=>readJson(statusFile,{bindings:[]}).bindings.some(b=>b.sessionId==='dsh-native'&&b.committedMessages===2),'native reverse bootstrap');
   const original=readJson(configFile).bindings.find(b=>b.sessionId==='dsh-native');assert(original.sourceFile&&fs.existsSync(original.sourceFile));
+  const listed=await client.request('thread/list',{limit:100,useStateDbOnly:true,modelProviders:[]});
+  assert(listed.data.some(thread=>thread.id===original.threadId),'committed DSH-only chat must be returned by the native sidebar list');
   assert.throws(()=>assertBridgeOffline(configFile),/CODEX_BRIDGE_MUST_BE_STOPPED/);
   const made=await client.request('thread/start',{cwd:f.dir,historyMode:'paginated',ephemeral:false});
+  // An unused desktop draft must not create an orphaned DSH mirror on restart.
+  await new Promise(resolve=>setTimeout(resolve,200));
+  assert.equal(registered.has(made.thread.id),false);
   await client.request('thread/inject_items',{threadId:made.thread.id,items:[{type:'message',id:'msg_local_user',role:'user',content:[{type:'input_text',text:'Codex public text'}]},
     {type:'message',id:'msg_local_reply',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Codex public reply'}]}]});
   await until(()=>registered.has(made.thread.id)&&sessions.get(registered.get(made.thread.id)).messages.length===2,'native forward text');
+  acknowledgeWithoutWriting=true;
+  await client.request('thread/inject_items',{threadId:made.thread.id,items:[{type:'message',id:'msg_ack_check',role:'user',content:[{type:'input_text',text:'acknowledgement alone is insufficient'}]}]});
+  await until(()=>readJson(statusFile,{bindings:[]}).bindings.some(b=>b.threadId===made.thread.id&&b.lastPushError?.includes('DSH_APPEND_NOT_READABLE')),'unreadable acknowledgement reported');
+  const forwardBinding=readJson(configFile).bindings.find(b=>b.threadId===made.thread.id);
+  assert(readJson(forwardBinding.ledgerFile+'.forward.json').pending.some(m=>m.id==='msg_ack_check'));
+  acknowledgeWithoutWriting=false;
+  await until(()=>sessions.get(registered.get(made.thread.id)).messages.length===3,'pending receipt retried');
   publishSettings(configFile,{enabled:false});sessions.get('dsh-native').messages.push({id:'native-later',role:'user',text:'Catch up after pause',contentTypes:['text']});
   await new Promise(resolve=>setTimeout(resolve,350));assert.equal(new Ledger(original.ledgerFile,original.threadId,'dsh-native').data.batches.flatMap(b=>b.messages).length,2);
   publishSettings(configFile,{enabled:true,autoBind:true,reverseBind:true});
