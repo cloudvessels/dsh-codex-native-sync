@@ -11,6 +11,8 @@ import {TurnCache} from './turn-cache.mjs';
 import {loadSettings} from '../dsh-plugin/src/settings.mjs';
 import {registerBridgeOwner} from '../dsh-plugin/src/state.mjs';
 import {resolveNativeCli} from './src/native-cli.mjs';
+import {resolveRollout} from './rollout-source.mjs';
+import {ensureSidebarIndex} from './sidebar-index.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = process.env.DSH_BRIDGE_CONFIG ?? path.join(root, 'config-v3.json');
@@ -57,6 +59,7 @@ if (!serverMode) {
   const settings = () => loadSettings(configFile, config);
   const syncEnabled = () => settings().enabled && !(config.pluginControlFile && readJson(config.pluginControlFile, {enabled:true}).enabled === false);
   const registering = new Map();
+  const draftCandidates = new Map();
   const reverseJobsFile = path.join(path.dirname(config.statusFile), 'reverse-jobs.json');
   const reverseJobs = readJson(reverseJobsFile, {});
 
@@ -72,6 +75,9 @@ if (!serverMode) {
   async function autoRegister(thread) {
     const tid=thread?.id;
     if(bootstrapOnly||!tid||!syncEnabled()||!settings().autoBind||thread.ephemeral||typeof thread.source==='object')return;
+    // thread/start may describe a disposable draft. Discovery will register it
+    // after a real message has materialized its durable native history.
+    if(!resolveRollout(thread.path)){draftCandidates.set(tid,thread);return;}
     if(byThread.has(tid))return;
     if(registering.has(tid))return registering.get(tid);
     const operation=(async()=>{
@@ -82,7 +88,7 @@ if (!serverMode) {
           ledger:new Ledger(path.join(ledgerDir,tid+'.json'),tid,result.sessionId),
           rolloutPath:thread.path,loaded:true,active:thread.status?.type==='active',uncertain:false,
           delivered:0,lastError:null,lastPushError:null,lastSyncAt:null,origin:'codex',archived:false};
-        persistBinding(configFile,binding);states.push(binding);byThread.set(tid,binding);
+        persistBinding(configFile,binding);states.push(binding);byThread.set(tid,binding);draftCandidates.delete(tid);
         debug({state:'auto-bound',threadId:tid,sessionId:binding.sessionId});save();
       }catch(error){discoveryError=error.message;save();}
     })();
@@ -303,6 +309,7 @@ if (!serverMode) {
         for (const n of notifications(binding.threadId, batch)) output(n);
         binding.delivered += batch.messages.length;
       }
+      if(!binding.sidebarVerified)binding.sidebarVerified=ensureSidebarIndex(config.codexStateDb,binding.threadId,binding.ledger.committed());
       binding.lastError = null;
       const creationJob=reverseJobs[binding.sessionId];
       if(binding.origin==='dsh' && creationJob && !creationJob.nameSet) {
@@ -359,13 +366,23 @@ if (!serverMode) {
 
   async function pumpAll() {
     if(!syncEnabled())return;
+    for(const [tid,draft] of draftCandidates){
+      if(!resolveRollout(draft.path))continue;
+      try{const current=await request('thread/read',{threadId:tid,includeTurns:false});await autoRegister(current.thread);}
+      catch(error){discoveryError='DRAFT_DISCOVERY: '+error.message;}
+    }
     await sweepArchive();
     await reverseBind();
     for (const binding of states) { if (closed) return; await pump(binding); }
   }
 
-  const enqueue = () => { chain = chain.then(pumpAll, pumpAll); return chain; };
-  const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void enqueue(), config.debounceMs ?? 500); };
+  let pumpInFlight = null;
+  const enqueue = () => {
+    if(pumpInFlight)return pumpInFlight;
+    pumpInFlight=chain.then(pumpAll,pumpAll).finally(()=>{pumpInFlight=null;});chain=pumpInFlight;return chain;
+  };
+  // A reconcile interval shorter than debounce must not postpone receipt forever.
+  const schedule = () => { if(timer)return; timer = setTimeout(() => {timer=null;void enqueue();}, config.debounceMs ?? 500); };
 
   // Forward only persisted public text. The durable outbox retries busy/offline peers.
   const outboxes=new Map(),operationBoxes=new Map();let forwardBusy=false;
@@ -398,16 +415,19 @@ if (!serverMode) {
           if(b.threadId===config.legacyForwardThreadId)continue;
           let box=outboxes.get(b.threadId);
           if(!box){box=new TextOutbox(b.ledger.file+'.forward.json',b.threadId);outboxes.set(b.threadId,box);}
-          box.scan(b.rolloutPath);if(!box.data.pending.length)continue;
+          await box.scan(b.rolloutPath);if(!box.data.pending.length)continue;
           const snapshot=await dsh('/snapshot?sessionId='+encodeURIComponent(b.sessionId));
           if(!syncEnabled())return;
           if(snapshot.agentStatus==='running')continue;
-          const existing=new Set(snapshot.messages.map(m=>m.id));
-          box.forget(new Set(box.data.pending.filter(m=>existing.has(box.importedId(m.id))).map(m=>m.id)));
+          const existing=new Map(snapshot.messages.map(m=>[m.id,m]));
+          box.forget(new Set(box.data.pending.filter(m=>box.receipted(m,existing)).map(m=>m.id)));
           while(box.data.pending.length){
             if(!syncEnabled())return;
             const batch=box.data.pending.slice(0,100);
             await dsh('/append',{sessionId:b.sessionId,source:'codex:'+b.threadId,messages:batch});
+            const receipt=await dsh('/snapshot?sessionId='+encodeURIComponent(b.sessionId));
+            const persisted=new Map(receipt.messages.map(m=>[m.id,m]));
+            if(batch.some(m=>{const stored=persisted.get(box.importedId(m.id));return !stored||stored.role!==m.role||stored.text!==m.text;}))throw Error('DSH_APPEND_NOT_READABLE: pending messages retained');
             box.forget(new Set(batch.map(m=>m.id)));
           }
           b.lastPushError=null;
@@ -466,6 +486,7 @@ if (!serverMode) {
     }
     if (x.params?.threadId && ['turn/started','turn/completed','item/completed','thread/compacted','thread/reverted'].includes(x.method)) nativeTurnsCache.invalidate(x.params.threadId);
     const notifyBinding = byThread.get(x.params?.threadId);
+    if(x.method==='thread/closed')draftCandidates.delete(x.params?.threadId);
     if (notifyBinding) {
       if (x.method === 'turn/started') { notifyBinding.active = true; save(); }
       if (x.method === 'item/completed' && x.params?.item) bufferPush(x.params.threadId, x.params.item);

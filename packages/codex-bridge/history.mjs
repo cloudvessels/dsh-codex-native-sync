@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {atomicJson,readJson} from '../dsh-plugin/src/state.mjs';
+import {resolveRollout,rolloutRecords} from './rollout-source.mjs';
 export {atomicJson,readJson};
 export const PREFIX='msg_dshlink_';
 export const MAX_ID=64;
@@ -119,30 +120,16 @@ export function pageRows(rows,params,scope){
  return {data,nextCursor:start+limit<rows.length&&data.length?cursorFor(data.at(-1).item?.id??data.at(-1).id):null,backwardsCursor:data.length?cursorFor(data[0].item?.id??data[0].id,true):null};
 }
 export async function readInjected(file,ids){
- const found=new Map();if(!file||!fs.existsSync(file)||!ids.size)return found;
+ const found=new Map();if(!resolveRollout(file)||!ids.size)return found;
  // Scan the entire file without allocating a string the size of the rollout.
  // An oversized record fails closed: never mistake an incomplete scan for missing IDs.
- const maxRecord=32*1024*1024, chunks=[];let bytes=0;
- const record=()=>{
-  if(!bytes)return;
-  const line=Buffer.concat(chunks,bytes).toString('utf8');chunks.length=0;bytes=0;
-  const x=JSON.parse(line),p=x.payload;
-  if(x.type!=='response_item'||p?.type!=='message'||!ids.has(p.id))return;
+ try {for await(const {row:x} of rolloutRecords(file)){
+  const p=x?.payload;
+  if(x?.type!=='response_item'||p?.type!=='message'||!ids.has(p.id))continue;
   const value={role:p.role,text:(p.content??[]).map(b=>b.text??'').join('')},old=found.get(p.id);
   if(old&&(old.role!==value.role||old.text!==value.text))throw Error('ROLL_OUT_ID_CONFLICT');
   found.set(p.id,value);
- };
- for await(const chunk of fs.createReadStream(file,{highWaterMark:256*1024})){
-  let start=0;
-  while(start<chunk.length){
-   const newline=chunk.indexOf(10,start),end=newline<0?chunk.length:newline;
-   const part=chunk.subarray(start,end);bytes+=part.length;
-   if(bytes>maxRecord)throw Error('INJECTION_SCAN_RECORD_TOO_LARGE');
-   if(part.length)chunks.push(part);
-   if(newline<0)break;
-   record();start=newline+1;
-  }
- }
+ }}catch(error){if(error.message==='ROLLOUT_RECORD_TOO_LARGE')throw Error('INJECTION_SCAN_RECORD_TOO_LARGE');throw error;}
  // A writer may still be completing the final JSONL row. Only complete rows count.
  return found;
 }

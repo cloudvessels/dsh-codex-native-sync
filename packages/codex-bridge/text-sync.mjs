@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {atomicJson, readJson, PREFIX, hash, codexId} from './history.mjs';
+import {resolveRollout, rolloutRecords} from './rollout-source.mjs';
 
-export const REVISION = '0.3.8-resume-cursor';
+export const REVISION = '0.3.9-history-receipt';
 
 export function incomingMessages(view, sessionId, identitySessionId = sessionId) {
   if (view.targetSessionId !== sessionId) throw Error('DSH_BINDING_MISMATCH');
@@ -36,48 +37,63 @@ export class TextOutbox {
     if (this.data.threadId !== threadId) throw Error('OUTBOX_BINDING_MISMATCH');
   }
   save() { atomicJson(this.file, this.data); }
-  scan(sourceFile) {
-    if (!sourceFile || !fs.existsSync(sourceFile)) return;
-    if (this.data.sourceFile && path.resolve(this.data.sourceFile) !== path.resolve(sourceFile)) {
-      const fd = fs.openSync(sourceFile, 'r');
-      try {
-        const bytes = Buffer.alloc(65536), n = fs.readSync(fd, bytes, 0, bytes.length, 0);
-        const text = bytes.subarray(0, n).toString('utf8'), end = text.indexOf('\n');
-        if (end < 0) throw Error('SOURCE_PATH_UNVERIFIED');
-        const first = JSON.parse(text.slice(0, end));
-        if (first.type !== 'session_meta' || first.payload?.id !== this.threadId) throw Error('SOURCE_PATH_CHANGED');
-      } finally { fs.closeSync(fd); }
+  async scan(sourceFile) {
+    const resolved = resolveRollout(sourceFile);
+    if (!resolved) return;
+    const stat = fs.statSync(resolved);
+    const physicalRevision = [resolved,stat.size,stat.mtimeMs,stat.ctimeMs].join('\0');
+    if(this.data.sourceFile===sourceFile && this.data.physicalRevision===physicalRevision)return;
+    const next = structuredClone(this.data);
+    const changedPath = next.sourceFile && path.resolve(next.sourceFile) !== path.resolve(sourceFile);
+    if (!changedPath && !resolved.endsWith('.zst') && fs.statSync(resolved).size < next.offset) throw Error('SOURCE_TRUNCATED');
+    const head = rolloutRecords(resolved);
+    let first;
+    try { first = (await head.next()).value; } finally { await head.return(); }
+    const headHash = first ? hash(first.bytes) : null;
+    const changedHead = next.headHash && next.headHash !== headHash;
+    if (changedPath || changedHead) {
+      if (first?.row?.type !== 'session_meta' || first.row.payload?.id !== this.threadId) throw Error('SOURCE_PATH_CHANGED');
+      // A continuation is not the old file with a different name. Reconcile its
+      // entire public prefix by stable message ID instead of reusing byte offsets.
+      next.offset = 0; next.line = 0;
     }
-    const size = fs.statSync(sourceFile).size;
-    if (size < this.data.offset) throw Error('SOURCE_TRUNCATED');
-    if (size === this.data.offset) return;
-    const fd = fs.openSync(sourceFile, 'r');
-    let position = this.data.offset, pending = Buffer.alloc(0);
-    const known = new Set(this.data.pending.map(m => m.id));
-    try {
-      while (position < size) {
-        const buffer = Buffer.alloc(Math.min(1024 * 1024, size - position));
-        const n = fs.readSync(fd, buffer, 0, buffer.length, position); if (!n) break;
-        position += n; pending = Buffer.concat([pending, buffer.subarray(0, n)]);
-        let end;
-        while ((end = pending.indexOf(10)) >= 0) {
-          const bytes = pending.subarray(0, end); pending = pending.subarray(end + 1);
-          this.data.offset += end + 1; this.data.line++;
-          if (!bytes.length) continue;
-          const row = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')), p = row.payload;
-          if (row.type !== 'response_item' || p?.type !== 'message' || !['user', 'assistant'].includes(p.role)) continue;
-          if (String(p.id ?? '').startsWith(PREFIX)) continue;
-          if (p.role === 'assistant' && !['commentary', 'final_answer'].includes(p.phase)) continue;
-          const text = (p.content ?? []).filter(b => ['text', 'input_text', 'output_text'].includes(b.type)).map(b => b.text ?? '').join('').trim();
-          if (!text || (p.role === 'user' && /^\s*<(environment_context|external_codex_apps_open_page)>/.test(text))) continue;
-          const id = p.id ?? 'line-' + this.data.line;
-          if (known.has(id)) continue;
-          this.data.pending.push({id, role: p.role, text, time: Date.parse(row.timestamp) || 0}); known.add(id);
-        }
-      }
-    } finally { fs.closeSync(fd); }
-    this.data.sourceFile = sourceFile; this.save();
+    if (!resolved.endsWith('.zst') && fs.statSync(resolved).size < next.offset) throw Error('SOURCE_TRUNCATED');
+    const known = new Set(next.pending.map(m => m.id));
+    for await (const {row, end} of rolloutRecords(resolved, {offset: next.offset})) {
+      next.offset = end; next.line++;
+      const p = row?.payload;
+      if (row?.type !== 'response_item' || p?.type !== 'message' || !['user', 'assistant'].includes(p.role)) continue;
+      if (String(p.id ?? '').startsWith(PREFIX)) continue;
+      if (p.role === 'assistant' && !['commentary', 'final_answer'].includes(p.phase)) continue;
+      const text = (p.content ?? []).filter(b => ['text', 'input_text', 'output_text'].includes(b.type)).map(b => b.text ?? '').join('').trim();
+      if (!text || (p.role === 'user' && /^\s*<(environment_context|external_codex_apps_open_page)>/.test(text))) continue;
+      const id = p.id ?? 'line-' + next.line;
+      if (known.has(id)) continue;
+      next.pending.push({id, role: p.role, text, time: Date.parse(row.timestamp) || 0}); known.add(id);
+    }
+    next.sourceFile = sourceFile; next.headHash = headHash; next.physicalRevision = physicalRevision;
+    // Parse/decompression failures must never advance the durable receipt cursor.
+    this.data = next; this.save();
   }
   forget(ids) { this.data.pending = this.data.pending.filter(m => !ids.has(m.id)); this.save(); }
   importedId(id) { return 'shared-chat-' + hash('codex:' + this.threadId + '\0' + id); }
+  receipted(message, existing) {
+    // Initial historical imports used the same original message ID with the
+    // bare thread source. Recognize that exact identity when rescanning a file.
+    const keys=[this.importedId(message.id),'shared-chat-'+hash(this.threadId+'\0'+message.id)];
+    let found=false;
+    for(const id of keys){const stored=existing.get(id);if(!stored)continue;
+      let same=stored.text===message.text;
+      if(!same&&message.role==='user'){
+        const comparable=text=>{
+          text=String(text??'').replace(/\r\n/g,'\n').trim();
+          if(text.startsWith('# Files mentioned by the user:')){const at=text.indexOf('## My request:');if(at<0)return text;text=text.slice(at+14).replace(/<image\b[^>]*>[\s\S]*?<\/image>/g,'').trim();}
+          return text.replace(/\n\n附件：[\s\S]*$/,'').trim();
+        };
+        same=comparable(stored.text)===comparable(message.text);
+      }
+      if(stored.role!==message.role||!same)throw Error('DSH_FORWARD_MESSAGE_CHANGED');found=true;
+    }
+    return found;
+  }
 }
