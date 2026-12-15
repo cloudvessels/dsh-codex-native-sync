@@ -1,3 +1,4 @@
+import {flushSessions} from './session-host.mjs';
 // Rename bound live mirrors through the native API. Archived old copies are
 // deliberately outside the binding map; no message or binding is rewritten.
 export function sessionTitle(row) {
@@ -28,6 +29,6 @@ export async function syncBoundTitles(ctx, bindings, rows, dry = false, receipts
       result.changed.push({...change, stored});
     } catch (error) { result.errors.push({...change, error: error.message}); }
   }
-  if (!dry && wrote) await ctx.sessionPersistence.flush();
+  if (!dry && wrote) await flushSessions(ctx);
   return result;
 }

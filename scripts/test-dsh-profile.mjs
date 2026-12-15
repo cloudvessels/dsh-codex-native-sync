@@ -72,31 +72,35 @@ try{
   stage='install';
   await run(['plugin','--profile','web','add','--ignore-scripts','--config.auto-install-peers=false',archive]);installed=true;
   assert.match(await run(['--profile','web','--dump-config']),/codex-native-sync/);report.install='passed';
-  const server=createServer();await new Promise((done,reject)=>server.once('error',reject).listen(0,'127.0.0.1',done));
-  const port=server.address().port;await new Promise(done=>server.close(done));
-  stage='start';
-  child=spawn(process.execPath,[cli,'web','--no-open','--port',String(port)],{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});
-  child.on('error',error=>{log+=error.message;});
-  for(const stream of [child.stdout,child.stderr])stream.on('data',bytes=>{log=(log+bytes.toString()).slice(-65536);});
-  let launchUrl;
-  for(const until=Date.now()+90000;Date.now()<until;){
-    launchUrl=/dsh web: (http:\/\/[^\s]+)/.exec(log)?.[1];if(launchUrl)break;
-    if(child.exitCode!==null)throw Error('host exited '+child.exitCode);await pause();
-  }
-  assert(launchUrl,'host launch URL timeout');
-  const login=await fetch(launchUrl,{redirect:'manual',signal:AbortSignal.timeout(10000)});
-  assert([302,303].includes(login.status),'host authentication redirect');
-  const cookie=login.headers.getSetCookie().map(row=>row.split(';')[0]).join('; ');assert(cookie);
-  const home=await fetch(new URL('/',launchUrl),{headers:{cookie},signal:AbortSignal.timeout(10000)});assert.equal(home.status,200);
   let state;
-  for(const until=Date.now()+30000;Date.now()<until;){
-    try{state=JSON.parse(fs.readFileSync(path.join(dataDir,'sync-status.json'),'utf8'));if(state.ready)break;}catch{}
-    await pause();
+  async function startHost(){
+    log='';
+    const server=createServer();await new Promise((done,reject)=>server.once('error',reject).listen(0,'127.0.0.1',done));
+    const port=server.address().port;await new Promise(done=>server.close(done));
+    stage='start';
+    child=spawn(process.execPath,[cli,'web','--no-open','--port',String(port)],{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});
+    child.on('error',error=>{log+=error.message;});
+    for(const stream of [child.stdout,child.stderr])stream.on('data',bytes=>{log=(log+bytes.toString()).slice(-65536);});
+    let launchUrl;
+    for(const until=Date.now()+90000;Date.now()<until;){
+      launchUrl=/dsh web: (http:\/\/[^\s]+)/.exec(log)?.[1];if(launchUrl)break;
+      if(child.exitCode!==null)throw Error('host exited '+child.exitCode);await pause();
+    }
+    assert(launchUrl,'host launch URL timeout');
+    const login=await fetch(launchUrl,{redirect:'manual',signal:AbortSignal.timeout(10000)});
+    assert([302,303].includes(login.status),'host authentication redirect');
+    const cookie=login.headers.getSetCookie().map(row=>row.split(';')[0]).join('; ');assert(cookie);
+    const home=await fetch(new URL('/',launchUrl),{headers:{cookie},signal:AbortSignal.timeout(10000)});assert.equal(home.status,200);
+    for(const until=Date.now()+30000;Date.now()<until;){
+      try{state=JSON.parse(fs.readFileSync(path.join(dataDir,'sync-status.json'),'utf8'));if(state.ready&&state.pid===child.pid)break;}catch{}
+      await pause();
+    }
+    assert(state?.ready&&state.pid===child.pid,'sync host did not initialize');
   }
-  assert(state?.ready,'sync host did not initialize');
-  const token=fs.readFileSync(tokenFile,'utf8').trim(),endpoint='http://127.0.0.1:'+state.port;
+  await startHost();
+  const token=fs.readFileSync(tokenFile,'utf8').trim(),endpoint=()=> 'http://127.0.0.1:'+state.port;
   const post=async(route,body={})=>{
-    const response=await fetch(endpoint+route,{method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify(body),signal:AbortSignal.timeout(10000)});
+    const response=await fetch(endpoint()+route,{method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify(body),signal:AbortSignal.timeout(10000)});
     const value=await response.json();assert.equal(response.status,200,JSON.stringify(value));return value;
   };
   const status=await post('/status');assert.equal(status.modelRequests,0);
@@ -107,7 +111,13 @@ try{
   assert.equal((await post('/append',{sessionId,source:'codex:store-fixture',messages})).appendedMessages,0);
   assert.deepEqual((await post('/snapshot?sessionId='+encodeURIComponent(sessionId))).messages.map(row=>row.role),['user','assistant']);
   assert.equal((await post('/status')).modelRequests,0);
-  report.start='passed';report.nativeTextAndDedup='passed';report.modelRequests=0;
+  const committed=(await post('/snapshot?sessionId='+encodeURIComponent(sessionId))).messages.map(({id,role,text})=>({id,role,text}));
+  await stop();await startHost();
+  assert.deepEqual((await post('/snapshot?sessionId='+encodeURIComponent(sessionId))).messages.map(({id,role,text})=>({id,role,text})),committed);
+  assert.equal((await post('/append',{sessionId,source:'codex:store-fixture',messages})).appendedMessages,0);
+  assert.deepEqual((await post('/snapshot?sessionId='+encodeURIComponent(sessionId))).messages.map(row=>row.text),messages.map(row=>row.text));
+  assert.equal((await post('/status')).modelRequests,0);
+  report.start='passed';report.nativeTextAndDedup='passed';report.restart='passed';report.modelRequests=0;
   }
 }catch(error){
   report.failedStage=stage;report.reason=error.message.slice(0,300);

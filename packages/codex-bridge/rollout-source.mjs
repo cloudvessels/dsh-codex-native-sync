@@ -9,7 +9,7 @@ export function resolveRollout(file) {
 }
 
 /** Offsets are uncompressed JSONL bytes, so compression does not change them. */
-export async function* rolloutRecords(file, {maxRecord = 32 * 1024 * 1024, offset = 0} = {}) {
+export async function* rolloutRecords(file, {maxRecord = 64 * 1024 * 1024, offset = 0} = {}) {
   const resolved = resolveRollout(file);
   if (!resolved) throw Error('ROLLOUT_SOURCE_MISSING');
   const compressed = resolved.endsWith('.zst');

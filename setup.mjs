@@ -2,7 +2,7 @@
 import path from 'node:path';
 import {createPlan,prepare,activate,rollbackSetup} from './installer/setup.mjs';
 
-const args=process.argv.slice(2),flags=new Set(['--dry','--apply','--activate','--rollback','--help']);
+const args=process.argv.slice(2),flags=new Set(['--dry','--apply','--activate','--legacy-bridge','--rollback','--help']);
 const names=new Set(['--profile','--runtime','--codex-home','--native-cli','--node','--compiler','--runtime-binary','--port','--plugin-port']);
 const values={};
 try{
@@ -13,16 +13,18 @@ try{
   }
   if(args.includes('--help')||!args.length){
     console.log('准备：node setup.mjs --profile <DSH profile> --runtime <固定目录> --native-cli <原生 codex.exe> [--codex-home <目录>] [--dry | --apply]');
-    console.log('接入：node setup.mjs --runtime <固定目录> --activate');
+    console.log('登记插件：node setup.mjs --runtime <固定目录> --activate');
+    console.log('已验收的旧版环境才可加 --legacy-bridge；新版 Desktop Primary Runtime 使用原生启动');
     console.log('回滚：node setup.mjs --runtime <固定目录> --rollback');
   }else{
     const modes=['--apply','--activate','--rollback'].filter(flag=>args.includes(flag));
     if(modes.length>1||args.includes('--dry')&&modes.length)throw Error('预演、准备、接入、回滚应分别执行');
+    if(args.includes('--legacy-bridge')&&!args.includes('--activate'))throw Error('--legacy-bridge 仅用于 --activate');
     if(args.includes('--activate')||args.includes('--rollback')){
       if(!values['--runtime'])throw Error('必须指定 --runtime');
       const runtime=path.resolve(values['--runtime']);
-      const result=args.includes('--activate')?await activate(runtime):await rollbackSetup(runtime);
-      console.log(JSON.stringify(result,null,2));console.log('请按 README 完成重启和实际双向验收；安装步骤完成不等于桌面验收通过。');
+      const result=args.includes('--activate')?await activate(runtime,{startup:args.includes('--legacy-bridge')}):await rollbackSetup(runtime);
+      console.log(JSON.stringify(result,null,2));console.log('请按 README 验收实际消息传输。');
     }else{
       const plan=createPlan({profile:values['--profile'],runtime:values['--runtime'],home:values['--codex-home'],native:values['--native-cli'],node:values['--node'],compiler:values['--compiler'],runtimeBinary:values['--runtime-binary'],port:values['--port'],pluginPort:values['--plugin-port']});
       if(args.includes('--apply'))console.log(JSON.stringify(await prepare(plan),null,2));

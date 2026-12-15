@@ -8,7 +8,7 @@
 
 DSH STORE 应定位到子目录 `packages/dsh-plugin`，仓库根目录是配套套件，不能作为独立 DSH 插件安装。商城声明、权限与逐版本验收状态见 [DSH STORE 接入说明](docs/DSH-STORE.md)。
 
-**当前发布状态：预览版。** 已验证隔离新库中的原生双向记录、DSH 设置页和重启恢复；Codex 桌面窗口的即时刷新及其他机器组合仍待验证。请先使用测试聊天验收。
+**当前发布状态为 Windows 预览版。** 已验证隔离新库中的原生双向记录、DSH 设置页和重启恢复。开发机上的新版 Codex 桌面通过可选 WebSocket 桥接完成双向接收，其他机器和版本组合仍待验证。请先使用测试聊天验收。
 
 Windows 使用者选择带 `windows-x64` 的 Release 附件，其中附带运行库；开发者可选源码包。[下载文件与校验说明](docs/RELEASE.md)。
 
@@ -31,6 +31,7 @@ Windows 使用者选择带 `windows-x64` 的 Release 附件，其中附带运行
 
 | 套件源码版本 | DSH 插件 | Codex 组件 |
 |---|---|---|
+| 0.4.0 | `dsh-codex-link` 0.2.0 | `dsh-codex-bridge` 0.4.0 |
 | 0.3.9-preview.1 | `dsh-codex-link` 0.1.5 | `dsh-codex-bridge` 0.3.9-preview.1 |
 | 0.3.8-preview.1 | `dsh-codex-link` 0.1.5 | `dsh-codex-bridge` 0.3.8-preview.1 |
 | 0.3.6-preview.1 | `dsh-codex-link` 0.1.5 | `dsh-codex-bridge` 0.3.4 |
@@ -77,7 +78,7 @@ packages/
 
 ## 安装前必须知道的限制
 
-1. **需要一次性改 `CODEX_CLI_PATH`**，并**重启一次 Codex**；之后日常开关同步不再需要重启。
+1. **新版 Codex 使用原生启动**。安装器检测到 Codex Desktop Primary Runtime 时会拒绝登记 `CODEX_CLI_PATH`，以免桌面启动失败。
 2. **默认只同步文字**。可选开启 Codex → DSH 的工具操作记录，会占用 DSH 上下文；不传附件或私有推理。详见[操作记录说明](docs/OPERATIONS.md)。
 3. **工作区归属按会话创建时的 `cwd` 计算**。重归属是离线维护操作，必须先正常退出 Codex；旧会话保留，迁移过程和恢复方式见 [维护说明](docs/MAINTENANCE.md)。
 4. **Codex 与 DSH 都必须在本机**，跨机器不在支持范围。
@@ -111,16 +112,30 @@ node setup.mjs --profile "$profileDir" --runtime "$runtimeDir" --native-cli "$na
 node setup.mjs --runtime "$runtimeDir" --activate
 ```
 
-这一步登记并核对 Codex 原生插件，然后设置用户级启动入口。完成后，正常退出并重新打开 Codex、DSH。
+这一步登记并核对 Codex 原生插件。新版桌面使用原生启动，通过下文的独立进程把已绑定聊天同步到 DSH。使用旧桥接的兼容条件见[安装说明](docs/INSTALLATION.md)。
 
-### 第 3 步：确认双向都通
+### 第 3 步：验收消息
+
+使用原生启动和独立正向同步时，在 Codex 发一条文字，核对它出现在 DSH 的同一会话，并查看 `native-forward-status.json`。新版 Windows 桌面可按安装说明启用 WebSocket 桥接后执行下面的双向检查。 [安装说明](docs/INSTALLATION.md)
 
 - `<运行目录>/last-launch.json`：应为 `mode: bridge`、`reason: ready`；
 - `<运行目录>/data/status-v2.json`：应为 `initialized: true`，各绑定的 `lastError` 为 `null`；首次聊天接入后绑定数增加；
 - DSH 设置里出现「Codex 同步」，六个开关可保存；
 - 两端各发一句，确认另一端的原生聊天中都出现。
 
-旧 `install.mjs` 仍保留用于已有部署的单侧文件登记或设置已有运行库路径，它不会替代上述完整流程。手工维护和运行库构建见 [维护说明](docs/MAINTENANCE.md)。
+旧 `install.mjs` 可用于单侧登记 DSH 插件。Codex 接入由 `setup.mjs --activate` 处理。手工维护和运行库构建见[维护说明](docs/MAINTENANCE.md)。
+
+### 原生启动与 Gemini 文件交接
+
+Codex 原生启动时，可用独立进程把已绑定聊天的公开文字补入 DSH。持续运行加 `--watch`。它遵守同步总开关和已有绑定，并与旧桥接互斥。
+
+```powershell
+node packages/codex-bridge/native-forward.mjs '<实际 bridge-config.json>' --watch
+```
+
+独立进程处理 Codex → DSH 文字，也可发现新的 Codex 聊天并建立 DSH 绑定。DSH → Codex 的原聊天写入和操作记录由桥接承担。结果保存在连接配置同目录的 `native-forward-status.json`。
+
+Gemini 任务可以通过 [文字文件交接](docs/GEMINI.md) 加入现有的 DSH 会话。0.4.0 的这条路径需要人工导出和上传，适合迁移或续接任务。
 
 ### 自动更新
 
@@ -136,10 +151,10 @@ DSH「Codex 同步 → 同步 Codex 操作步骤到 DSH」默认关闭，需要�
 
 ## 出问题了先看这里
 
-按顺序排除，多数问题三步内能定位：
+原生启动时，先检查 `native-forward-status.json` 的更新时间和逐会话结果。下面的桥接状态项适用于启用了 `--legacy-bridge` 的环境。
 
 1. **看 Codex 侧有没有接管**：`<运行库目录>\last-launch.json` 里 `"mode"` 应为 `bridge`。
-   `native` 说明桥接没起来——此时 Codex 能正常用，但同步是停的。
+   `native` 表示使用原生启动。此时 Codex → DSH 的状态以独立进程的 `native-forward-status.json` 为准。
 2. **看桥接状态**：`<运行目录>/data/status-v2.json` 的 `initialized` 应为 `true`，各 binding 的 `lastError` 应为 `null`。
 3. **看 DSH 侧有没有装好**：设置里有没有「Codex 同步」。
 4. **列表是空的**：DSH 启动时没带原来的 `DSH_HOME`，用持久化环境变量固定它。

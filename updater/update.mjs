@@ -68,6 +68,13 @@ export function clientsRunning(runtime){
   }return false;
 }
 export function updateEnabled(runtime){const record=readJson(path.join(runtime,'.setup','installation.json'),null);return record?.state==='activated'&&readJson(path.join(runtime,'update.json'),{}).enabled!==false&&loadSettings(record.plan.configFile).autoUpdate;}
+export function currentUpgradeOptions(plan){
+  const config=readJson(plan.configFile,{});
+  const endpoint=new URL(config.dshUrl??'http://127.0.0.1:'+plan.port);
+  if(endpoint.protocol!=='http:'||endpoint.hostname!=='127.0.0.1'||endpoint.pathname!=='/'||endpoint.search||endpoint.hash||endpoint.username||endpoint.password)throw Error('UNSAFE_UPGRADE_ENDPOINT');
+  return {profile:plan.profile,runtime:plan.runtime,home:plan.home,node:plan.node,
+    native:resolveNativeCli(config.nativeCli??plan.native),port:Number(endpoint.port||80),pluginPort:config.pluginPort??plan.pluginPort};
+}
 export async function applyPendingUpdate(runtime,{busy=clientsRunning,install}={}){
   const p=updaterPaths(runtime),pending=readJson(p.pending,null);if(!pending)return {state:'no-update'};
   if(!updateEnabled(runtime))return {state:'disabled'};
@@ -89,7 +96,7 @@ export async function applyPendingUpdate(runtime,{busy=clientsRunning,install}={
       // All archives, paths and byte hashes have been checked before executing
       // the updater/installer shipped by the one configured upstream repository.
       const setup=await import(pathToFileURL(path.join(source,'installer','setup.mjs')).href);
-      const old=prior.plan,newPlan=setup.createPlan({repository:source,profile:old.profile,runtime,home:old.home,native:resolveNativeCli(old.native),node:old.node,port:old.port,pluginPort:old.pluginPort});
+      const newPlan=setup.createPlan({repository:source,...currentUpgradeOptions({...prior.plan,runtime})});
       await setup.prepare(newPlan);
       if(prior.state==='activated')await setup.activate(runtime,{startup:false});
     }

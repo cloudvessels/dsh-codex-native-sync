@@ -3,9 +3,19 @@ import {test} from 'node:test';import assert from 'node:assert/strict';
 import {fixture,write} from './support.mjs';
 import {TextOutbox} from '../packages/codex-bridge/text-sync.mjs';
 import {readInjected,responseItem,hash} from '../packages/codex-bridge/history.mjs';
+import {rolloutRecords} from '../packages/codex-bridge/rollout-source.mjs';
 const row=p=>JSON.stringify(p)+'\n';
 const meta=id=>row({type:'session_meta',payload:{id}});
 const message=(id,text)=>row({type:'response_item',payload:{type:'message',id,role:'user',content:[{type:'input_text',text}]}});
+
+test('image-heavy records preserve public text and later receipts while retaining a hard size bound',async t=>{
+ const f=fixture(t),source=path.join(f.dir,'images.jsonl'),box=new TextOutbox(path.join(f.dir,'outbox.json'),'t');
+ const image={type:'response_item',payload:{type:'message',id:'with-image',role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,'+'A'.repeat(33*1024*1024)},{type:'input_text',text:'public caption'}]}};
+ write(source,meta('t')+row(image)+row({type:'response_item',payload:responseItem({id:'receipt',role:'assistant',text:'saved'})}));
+ await box.scan(source);assert.deepEqual(box.data.pending.map(m=>[m.id,m.text]),[['with-image','public caption'],['receipt','saved']]);
+ assert.equal((await readInjected(source,new Set(['receipt']))).get('receipt').text,'saved');
+ await assert.rejects(async()=>{for await(const unused of rolloutRecords(source,{maxRecord:32*1024*1024})){}},/ROLLOUT_RECORD_TOO_LARGE/);
+});
 
 test('plain-to-compressed history preserves logical offsets and collects compressed-only messages',async t=>{
  const f=fixture(t),source=path.join(f.dir,'rollout.jsonl'),box=new TextOutbox(path.join(f.dir,'outbox.json'),'t');

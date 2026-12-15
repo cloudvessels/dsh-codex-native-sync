@@ -1,3 +1,4 @@
+import {inspectSession,resolveSessionAgent,flushSessions,sessionArtifact} from './session-host.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -20,7 +21,7 @@ export const inject = ['sessionController', 'sessions', 'agents', 'sessionPersis
 export async function apply(ctx, options = {}) {
   const config=linkConfiguration(options),root=config.dataDir,project=config.project;
   fs.mkdirSync(root,{recursive:true});
-  const bridgeConfig=config.bridgeConfig,bridgeConfigPath=bridgeConfig,codexStateDb=config.codexStateDb;
+  const bridgeConfig=config.bridgeConfig,codexStateDb=config.codexStateDb;
   const threadId=config.legacyThreadId,sourceFile=config.legacySourceFile;
   const legacyEnabled=!!(threadId&&sourceFile);
   if(!!threadId!==!!sourceFile)throw Error('INCOMPLETE_LEGACY_CONFIG');
@@ -63,7 +64,7 @@ export async function apply(ctx, options = {}) {
   let listeningPort=config.port;
   const pushed = new Map(); // sessionId -> {count, lastAt, lastError}
 
-  const state = () => ({version: 3, pluginVersion: '0.1.5', settings: settings(), syncSteps: settings().syncSteps, sourceThreadId:threadId||null, targetSessionId: legacySessionId, title, workspaceId, port:listeningPort, pid: process.pid, bindings: bindings.size, ready, ...legacy});
+  const state = () => ({version: 3, pluginVersion: '0.2.0', settings: settings(), syncSteps: settings().syncSteps, sourceThreadId:threadId||null, targetSessionId: legacySessionId, title, workspaceId, port:listeningPort, pid: process.pid, bindings: bindings.size, ready, ...legacy});
 
   const save = () => {
     try { fs.writeFileSync(path.join(root, 'sync-status.json'), JSON.stringify({...state(), pushed: Object.fromEntries(pushed)}, null, 2)); } catch {}
@@ -96,7 +97,7 @@ export async function apply(ctx, options = {}) {
 
   async function snapshotFor(sessionId) {
     if(!sessionId)throw Error('SESSION_ID_REQUIRED');
-    const view = await ctx.sessionController.inspect(sessionId);
+    const view = await inspectSession(ctx, sessionId);
     r.validate(view.meta, view.events, view.inheritedEventCount);
     const messages = view.events.flatMap(e => {
       const m = e.type === 'user/message' ? e.data : e.type === 'assistant/message' ? e.data.message : null;
@@ -110,20 +111,20 @@ export async function apply(ctx, options = {}) {
       header: view.meta,
       events: view.events.length,
       messages,
-      artifact: ctx.sessionPersistence.locate(view.meta).path,
+      artifact: sessionArtifact(ctx, view.meta),
     };
   }
 
   async function appendTo(sessionId, source, messages) {
     if (!settings().enabled) throw Error('SYNC_PAUSED');
     if (![...bindings.values()].includes(sessionId)) throw new Error('UNKNOWN_BINDING');
-    const found = await ctx.sessionController.resolveAgent(sessionId);
+    const found = await resolveSessionAgent(ctx, sessionId);
     if (found.error) throw new Error('RESOLVE_' + found.error.code);
     if (found.agent.status === 'running') throw new Error('SESSION_BUSY');
     alignIdleAgent(found.agent, found.agent.session.snapshotEvents());
     const result = appendToLiveSession(found.agent.session, {source, messages}, r.validate);
     alignIdleAgent(found.agent, found.agent.session.snapshotEvents());
-    await ctx.sessionPersistence.flush();
+    await flushSessions(ctx, found.agent.session);
     const previous = pushed.get(sessionId) ?? {count: 0};
     pushed.set(sessionId, {count: previous.count + result.appendedMessages, lastAt: new Date().toISOString(), lastError: null});
     save();
@@ -135,7 +136,7 @@ export async function apply(ctx, options = {}) {
     if(!settings().enabled)throw Error('SYNC_PAUSED');
     const tid=[...bindings].find(([,sid])=>sid===sessionId)?.[0];
     if(!tid||source!=='codex:'+tid)throw Error('OPERATION_BINDING_MISMATCH');
-    const found=await ctx.sessionController.resolveAgent(sessionId);
+    const found=await resolveSessionAgent(ctx, sessionId);
     if(found.error)throw Error('RESOLVE_'+found.error.code);
     if(found.agent.status!=='idle')throw Error('SESSION_BUSY');
     if(!settings().syncSteps)throw Error('OPERATION_SYNC_DISABLED');
@@ -144,7 +145,7 @@ export async function apply(ctx, options = {}) {
     if(dry){const plan=planOperations(found.agent.session,{source,steps},r.validate);return {ok:true,mode:'native-tool-events',appendedSteps:plan.appendedSteps};}
     const result=appendOperations(found.agent.session,{source,steps},r.validate);
     alignIdleAgent(found.agent,found.agent.session.snapshotEvents());
-    await ctx.sessionPersistence.flush();
+    await flushSessions(ctx, found.agent.session);
     const previous=pushed.get(sessionId)??{count:0};pushed.set(sessionId,{...previous,steps:(previous.steps??0)+result.appendedSteps,lastAt:new Date().toISOString(),lastError:null});save();return result;
   }
 
@@ -165,14 +166,14 @@ export async function apply(ctx, options = {}) {
         ready = true;
       }
       if (Date.now() - lastTitleCheck > 15000) { lastTitleCheck = Date.now(); scheduleTitles(); }
-      const found = await ctx.sessionController.resolveAgent(legacySessionId);
+      const found = await resolveSessionAgent(ctx, legacySessionId);
       if (found.error) throw found.error;
       if (found.agent.status === 'running') { legacy.lastError = 'WAITING_FOR_DSH_IDLE'; save(); return state(); }
       if (path.resolve(found.agent.session.header.cwd) !== path.resolve(project)) throw new Error('BOUND_WORKSPACE_CHANGED');
       alignIdleAgent(found.agent, found.agent.session.snapshotEvents());
       const result = appendToLiveSession(found.agent.session, {source: threadId, messages: data.messages}, r.validate);
       alignIdleAgent(found.agent, found.agent.session.snapshotEvents());
-      await ctx.sessionPersistence.flush();
+      await flushSessions(ctx, found.agent.session);
       legacy.syncedMessages = data.messages.length;
       legacy.totalAppended += result.appendedMessages;
       legacy.syncRuns++;
@@ -193,8 +194,8 @@ export async function apply(ctx, options = {}) {
 
   const enqueue = () => chain = chain.then(sync, sync);
   const schedule = () => { if (!closed) { clearTimeout(timer); timer = setTimeout(() => void enqueue(), 400); } };
-  ctx.on('llm/stream', (options, next) => { if (options.sessionId === legacySessionId) { legacy.modelRequests++; save(); } return next(); }, {global: true, prepend: true});
-  ctx.on('agent/status', ({agent, status}) => { if (agent.id === legacySessionId && status !== 'running' && legacy.lastError === 'WAITING_FOR_DSH_IDLE') schedule(); }, {global: true});
+  if(legacyEnabled) ctx.on('llm/stream', (options, next) => { if (options.sessionId === legacySessionId) { legacy.modelRequests++; save(); } return next(); }, {global: true, prepend: true});
+  if(legacyEnabled) ctx.on('agent/status', ({agent, status}) => { if (agent.id === legacySessionId && status !== 'running' && legacy.lastError === 'WAITING_FOR_DSH_IDLE') schedule(); }, {global: true});
   const watcher = legacyEnabled?fs.watch(sourceFile, schedule):null;
   watcher?.on('error', error => { legacy.lastError = error.message; save(); });
 
@@ -214,7 +215,7 @@ export async function apply(ctx, options = {}) {
       const live = ctx.sessions.get(sessionId);
       if (live) await ctx.sessionTitle.rename(live, wanted || tid.slice(0, 8));
     } catch {}
-    await ctx.sessionPersistence.flush();
+    await flushSessions(ctx);
     registerBinding(tid, sessionId);
     return {sessionId, created: true, workspaceId: workspace.id};
   }
@@ -235,7 +236,7 @@ export async function apply(ctx, options = {}) {
       const projectRoots=roots.map(row=>({path:normalize(row.path),rawPath:String(row.path).replace(/^[\\/]{2}\?[\\/]/,''),
         name:projects.find(project=>project.id===row.project_id)?.name??row.project_id})).filter(row=>row.path);
       const cwdOf=new Map(threads.map(row=>[row.id,normalize(row.cwd)]));
-      const current=readJson(bridgeConfigPath,{bindings:[]});
+      const current=readJson(bridgeConfig,{bindings:[]});
       const moved=[],skipped=[];
       for(const binding of current.bindings){
         if(binding.sessionId===legacySessionId){skipped.push({sessionId:binding.sessionId,reason:'LEGACY_COLLECTOR_BOUND'});continue;}
@@ -243,15 +244,15 @@ export async function apply(ctx, options = {}) {
         const match=projectRoots.filter(row=>cwd===row.path||cwd.startsWith(row.path+'/')).sort((a,b)=>b.path.length-a.path.length)[0];
         if(!match){skipped.push({sessionId:binding.sessionId,reason:'NO_PROJECT'});continue;}
         try{
-          const view=await ctx.sessionController.inspect(binding.sessionId);
+          const view=await inspectSession(ctx, binding.sessionId);
           if(normalize(view.meta.cwd)===match.path){skipped.push({sessionId:binding.sessionId,reason:'ALREADY'});continue;}
           if(dry){moved.push({threadId:binding.threadId,sessionId:binding.sessionId,project:match.name,to:match.rawPath,dry:true});continue;}
           const snapshot=await snapshotFor(binding.sessionId);
           if(snapshot.agentStatus==='running')throw Error('SESSION_BUSY');
           const workspace=await ctx.workspaceRegistry.create(match.rawPath,match.name);
-          const result=await migrateBinding({ctx,configFile:bridgeConfigPath,bindingsFile:bindingsPath,binding,workspace,
+          const result=await migrateBinding({ctx,configFile:bridgeConfig,bindingsFile:bindingsPath,binding,workspace,
             targetPath:match.rawPath,snapshot,validate:r.validate});
-          const refreshed=readJson(bridgeConfigPath,{bindings:[]});
+          const refreshed=readJson(bridgeConfig,{bindings:[]});
           for(const row of refreshed.bindings)bindings.set(row.threadId,row.sessionId);
           moved.push({...result,project:match.name});
           if(result.archivePending)break;
@@ -259,7 +260,7 @@ export async function apply(ctx, options = {}) {
       }
       return {dry:!!dry,moved:moved.length,skipped:skipped.length,details:moved,reasons:skipped};
     };
-    return dry?execute():offlineMigration(bridgeConfigPath,ctx,execute);
+    return dry?execute():offlineMigration(bridgeConfig,ctx,execute);
   }
   // Mirror Codex project grouping: one DSH workspace per Codex project root, sessions attached by their thread cwd.
   async function organizeProjects() {
@@ -278,7 +279,7 @@ export async function apply(ctx, options = {}) {
       .filter(r => r.path);
     const cwdOf = new Map(cwdRows.map(r => [r.id, strip(r.cwd)]));
     let config;
-    try { config = JSON.parse(fs.readFileSync(bridgeConfigPath, 'utf8')); } catch { config = {bindings: []}; }
+    try { config = JSON.parse(fs.readFileSync(bridgeConfig, 'utf8')); } catch { config = {bindings: []}; }
     const moved = [], skipped = [];
     for (const binding of config.bindings ?? []) {
       const tid = binding.threadId, sessionId = binding.sessionId;
@@ -294,7 +295,7 @@ export async function apply(ctx, options = {}) {
         skipped.push({sessionId, reason: String(error?.message ?? error)});
       }
     }
-    await ctx.sessionPersistence.flush();
+    await flushSessions(ctx);
     return {workspaces: [...new Set(moved.map(m => m.workspace))], moved: moved.length, skipped: skipped.length, details: moved};
   }
 
@@ -328,7 +329,7 @@ export async function apply(ctx, options = {}) {
       else if (url.pathname === '/ensure') out = await ensureSession(parsed);
       else if (url.pathname === '/claim') throw Error('IMPLICIT_CLAIM_DISABLED');
       else if (url.pathname === '/register') {
-        await ctx.sessionController.inspect(parsed.sessionId);
+        await inspectSession(ctx, parsed.sessionId);
         out = registerBinding(parsed.threadId, parsed.sessionId);
       }
       else if (url.pathname === '/sessions') {

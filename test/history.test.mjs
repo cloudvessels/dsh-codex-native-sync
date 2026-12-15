@@ -60,6 +60,6 @@ test('receipt scan ignores partial UTF-8 tail and rejects conflicting receipts a
  fs.writeFileSync(file,row('保留原文')+'\n'+row('未完成'));
  assert.equal((await readInjected(file,new Set(['receipt']))).get('receipt').text,'保留原文');
  fs.appendFileSync(file,'\n');await assert.rejects(readInjected(file,new Set(['receipt'])),/ROLL_OUT_ID_CONFLICT/);
- fs.writeFileSync(file,' '.repeat(33*1024*1024)+'\n');
+ fs.writeFileSync(file,' '.repeat(65*1024*1024)+'\n');
  await assert.rejects(readInjected(file,new Set(['receipt'])),/INJECTION_SCAN_RECORD_TOO_LARGE/);
 });

@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-link",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "双向文字同步、可选 Codex 操作记录同步：DSH 设置页与宿主",
   "type": "module",
   "main": "./lib/index.js",
@@ -16,7 +16,7 @@
   ],
   "engines": {
     "node": ">=24.0.0",
-    "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5"
+    "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || ^0.3.0-rc.2"
   },
   "repository": {
     "type": "git",
@@ -35,14 +35,16 @@
   },
   "dsh": {
     "compatibility": {
-      "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5",
+      "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || ^0.3.0-rc.2",
       "dshReleases": {
         "0.2.0-rc.2": "unknown",
         "0.2.1-rc.2": "compatible",
         "0.2.1-rc.3": "compatible",
         "0.2.1-rc.4": "compatible",
         "0.2.1-rc.5": "compatible",
-        "0.2.2-alpha.2": "incompatible"
+        "0.2.2-alpha.2": "incompatible",
+        "0.2.2-rc.1": "compatible",
+        "0.3.0-rc.2": "compatible"
       },
       "dshOperations": {
         "0.2.0-rc.2": {
@@ -80,6 +82,18 @@
           "start": "failed",
           "uninstall": "passed",
           "rollback": "passed"
+        },
+        "0.2.2-rc.1": {
+          "install": "passed",
+          "start": "passed",
+          "uninstall": "passed",
+          "rollback": "passed"
+        },
+        "0.3.0-rc.2": {
+          "install": "unknown",
+          "start": "passed",
+          "uninstall": "unknown",
+          "rollback": "unknown"
         }
       }
     },

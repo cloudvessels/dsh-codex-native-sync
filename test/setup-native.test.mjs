@@ -11,6 +11,7 @@ import {SetupTransaction} from '../installer/transaction.mjs';
 import {readJson} from '../packages/dsh-plugin/src/state.mjs';
 import {checkForUpdate,applyPendingUpdate,digest,SOURCE} from '../updater/update.mjs';
 import {repository} from '../installer/setup.mjs';
+import {assertLegacyStartupCompatible} from '../installer/startup.mjs';
 
 const compiler=process.env.CSC_TEST_PATH??path.join(process.env.WINDIR??'','Microsoft.NET','Framework64','v4.0.30319','csc.exe');
 const available=process.platform==='win32'&&process.env.CODEX_TEST_CLI&&fs.existsSync(compiler);
@@ -30,12 +31,13 @@ test('prepared installation registers a real native plugin, boots its runtime an
   assert.equal((await prepare(f.plan)).state,'ready');
   const token=fs.readFileSync(readJson(f.plan.configFile).dshTokenFile,'utf8');assert.equal(token.length,64);
   const version=spawnSync(path.join(f.runtime,'Codex-DSH-Runtime.exe'),['--version'],{encoding:'utf8',windowsHide:true,timeout:10000});assert.equal(version.status,0,version.stderr);
-  let setting=null;const environment={get:async()=>setting,set:async value=>{setting=value;}};
-  const result=await activate(f.runtime,{environment});assert.equal(result.state,'activated');assert.equal(setting,path.join(f.runtime,'Codex-DSH-Runtime.exe'));
+  const environment={get:async()=>null,set:async()=>assert.fail('native activation must not replace the desktop launcher')};
+  const result=await activate(f.runtime,{environment});assert.equal(result.state,'activated');assert.equal(result.startupChanged,false);
   await activate(f.runtime,{environment});
-  assert.equal(SetupTransaction.load(f.runtime).data.environment.before,null);
+  assert.equal(SetupTransaction.load(f.runtime).data.environment,undefined);
   assert.match(fs.readFileSync(path.join(f.home,'config.toml'),'utf8'),/dsh-chat-sync@dsh-local-sync/);
-  const client=new Client(setting,['app-server','--analytics-default-enabled'],{CODEX_HOME:path.join(f.dir,'wrong-home'),DSH_BRIDGE_CONFIG:path.join(f.dir,'wrong-config.json'),DSH_SYNC_DISABLE_UPDATES:'1'});
+  const launcher=path.join(f.runtime,'Codex-DSH-Runtime.exe');
+  const client=new Client(launcher,['app-server','--analytics-default-enabled'],{CODEX_HOME:path.join(f.dir,'wrong-home'),DSH_BRIDGE_CONFIG:path.join(f.dir,'wrong-config.json'),DSH_SYNC_DISABLE_UPDATES:'1'});
   f.cleanups.push(()=>client.close());await client.initialize();
   assert.equal(readJson(path.join(f.runtime,'last-launch.json')).mode,'bridge');
   await assert.rejects(rollbackSetup(f.runtime,environment),/CODEX_BRIDGE_MUST_BE_STOPPED|正常退出/);
@@ -50,9 +52,18 @@ test('prepared installation registers a real native plugin, boots its runtime an
   await mcp.request('tools/call',{name:'sync_resume',arguments:{}});
   await mcp.close();await client.close();
   await rollbackSetup(f.runtime,environment);
-  assert.equal(setting,null);assert.equal(fs.readFileSync(profileFile,'utf8'),before);assert.equal(fs.readFileSync(path.join(f.home,'config.toml'),'utf8'),f.original);
+  assert.equal(fs.readFileSync(profileFile,'utf8'),before);assert.equal(fs.readFileSync(path.join(f.home,'config.toml'),'utf8'),f.original);
   assert(fs.existsSync(f.plan.configFile));assert.equal(fs.readFileSync(readJson(f.plan.configFile).dshTokenFile,'utf8'),token);
   assert(!fs.existsSync(path.join(f.runtime,'Codex-DSH-Runtime.exe')));
+});
+
+test('legacy startup refuses a primary runtime or an inconclusive package check', () => {
+  const result = (status, stdout) => ({platform: 'win32', run: () => ({status, stdout})});
+  assert.throws(() => assertLegacyStartupCompatible(result(0, 'primary\r\n')), /Primary Runtime/);
+  assert.throws(() => assertLegacyStartupCompatible(result(0, 'desktop\r\n')), /新版 Codex/);
+  assert.throws(() => assertLegacyStartupCompatible(result(0, '')), /无法确认/);
+  assert.throws(() => assertLegacyStartupCompatible(result(1, 'none')), /无法确认/);
+  assert.doesNotThrow(() => assertLegacyStartupCompatible(result(0, 'none\r\n')));
 });
 test('a preparation failure restores an existing DSH profile and keeps unrelated data',{skip:!available},async t=>{
   const f=await setupFixture(t),file=path.join(f.profile,'package.json'),before=fs.readFileSync(file,'utf8');
@@ -70,7 +81,7 @@ test('downloaded update installs both real components and native plugin, retains
   const before=SetupTransaction.load(f.runtime).data;
   const chat=path.join(f.runtime,'data','keep-chat.json');write(chat,'retain chat and ledger bytes');
   const token=fs.readFileSync(readJson(f.plan.configFile).dshTokenFile,'utf8');
-  const source=path.join(f.dir,'new-release'),version='999.0.0-preview.1';fs.mkdirSync(source);
+  const source=path.join(f.dir,'new-release'),version='999.0.0';fs.mkdirSync(source);
   const copy=(from,to)=>{if(fs.statSync(from).isDirectory()){fs.mkdirSync(to,{recursive:true});for(const name of fs.readdirSync(from))copy(path.join(from,name),path.join(to,name));}else write(to,fs.readFileSync(from));};
   for(const name of ['package.json','release.mjs','setup.mjs','installer','updater','packages'])copy(path.join(repository,name),path.join(source,name));
   const manifest=JSON.parse(fs.readFileSync(path.join(source,'package.json')));manifest.version=version;write(path.join(source,'package.json'),JSON.stringify(manifest));
@@ -80,7 +91,7 @@ test('downloaded update installs both real components and native plugin, retains
   write(path.join(path.dirname(bin),'runtime-build.json'),JSON.stringify({suiteVersion:version,sha256:digest(fs.readFileSync(bin)),sourceSha256:digest(fs.readFileSync(code))}));
   const archive=path.join(f.dir,'new-release.zip'),tar=spawnSync('tar',['-a','-cf',archive,'-C',source,'.'],{encoding:'utf8',windowsHide:true});assert.equal(tar.status,0,tar.stderr);
   const bytes=fs.readFileSync(archive),name=`dsh-codex-native-sync-${version}-windows-x64.zip`,url=n=>`https://github.com/${SOURCE}/releases/download/v${version}/${n}`;
-  const release={id:123,tag_name:'v'+version,prerelease:true,assets:[{name,size:bytes.length,digest:'sha256:'+digest(bytes),browser_download_url:url(name)},{name:'release-manifest.json',browser_download_url:url('release-manifest.json')}]};
+  const release={id:123,tag_name:'v'+version,prerelease:false,assets:[{name,size:bytes.length,digest:'sha256:'+digest(bytes),browser_download_url:url(name)},{name:'release-manifest.json',browser_download_url:url('release-manifest.json')}]};
   const fetcher=async u=>new Response(u.includes('/releases?')?JSON.stringify([release]):u.endsWith('release-manifest.json')?JSON.stringify({version,files:[{name,bytes:bytes.length,sha256:digest(bytes)}]}):bytes);
   await checkForUpdate(f.runtime,{fetcher});assert.equal((await applyPendingUpdate(f.runtime,{busy:()=>false})).state,'installed');
   assert.equal(SetupTransaction.load(f.runtime).data.plan.release.version,version);

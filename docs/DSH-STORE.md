@@ -36,6 +36,11 @@ Bundle 不再默认覆盖 `session-title` 的官方配置。保留已有用户�
 
 ## 逐版本证据
 
+### 2026-11-05：0.4.0 / DSH 插件 0.2.0
+
+适配 DSH 0.2.2-rc.1 的 `sessionQuery.observeSession`、所属 Agent 解析和 `sessions.flush(session)`。Windows 官方 CLI 临时 Profile 已通过安装、启动、追加与去重、重启后冷读取及重复回执核对、卸载与恢复原组合；模型请求为 0。`compatible` 与操作状态基于这次 Windows 验收，Linux/macOS 仍待 CI；旧版 0.2.1-rc.4 也完成相同的重启验收。0.2.2-alpha.2 的旧版失败记录保留，尚未重新验收的版本不会扩大安装范围。
+
+
 ### 2026-10-30 发布复核
 
 实时官方窗口已变为 `0.2.1-rc.4`、`0.2.1-rc.5`、`0.2.2-alpha.2`。[公开验收 #8](https://github.com/cloudvessels/dsh-codex-native-sync/actions/runs/41025028175) 在 Linux、macOS、Windows 上确认 rc.4、rc.5 的安装、启动、文字追加去重、卸载及原组合恢复均通过，rc.5 已补入精确兼容声明。

@@ -48,3 +48,8 @@ test('one-side update reports the other side as unverified', t => {
   assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/另一侧的安装状态尚未核验/);
   assert.doesNotMatch(result.stdout,/半残状态|两侧都已登记/);
 });
+test('the old installer cannot register a Codex startup override', t => {
+  const {dir,runtime}=fixture(t), result=run(dir,'--runtime',runtime);
+  assert.equal(result.status,1);
+  assert.match(result.stdout,/保留原生启动/);
+});

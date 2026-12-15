@@ -7,6 +7,15 @@ import {TextOutbox, incomingMessages, persistBinding} from '../packages/codex-br
 import {Ledger, responseItem} from '../packages/codex-bridge/history.mjs';
 const temp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'dsh-text-regression-'));
 const row=p=>JSON.stringify({type:'response_item',payload:p})+'\n';
+
+test('a changed old message remains pending without blocking unrelated new messages',()=>{
+ const dir=temp(),box=new TextOutbox(path.join(dir,'outbox.json'),'t');
+ box.data.pending=[{id:'changed',role:'user',text:'new version'},{id:'known',role:'assistant',text:'stored'},{id:'fresh',role:'user',text:'next question'}];
+ const existing=new Map([[box.importedId('changed'),{role:'user',text:'original version'}],[box.importedId('known'),{role:'assistant',text:'stored'}]]);
+ const result=box.reconcile(existing);assert.deepEqual(result.conflicts.map(m=>m.id),['changed']);assert.deepEqual(result.ready.map(m=>m.id),['fresh']);
+ box.forget(new Set([...result.acknowledged,...result.ready].map(m=>m.id)));
+ assert.deepEqual(new TextOutbox(box.file,'t').data.pending.map(m=>m.id),['changed']);assert.equal(existing.get(box.importedId('changed')).text,'original version');
+});
 test('public text outbox excludes operations, analysis, runtime messages, and injected echoes',async()=>{
  const dir=temp(),source=path.join(dir,'rollout.jsonl');
  fs.writeFileSync(source,row({type:'message',id:'u',role:'user',content:[{type:'input_text',text:'user'}]})+

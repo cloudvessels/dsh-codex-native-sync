@@ -1,3 +1,4 @@
+import {inspectSession,resolveSessionAgent,flushSessions} from './session-host.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -54,7 +55,7 @@ export async function migrateBinding({ctx,configFile,bindingsFile,binding,worksp
   const oldLedger=readJson(stored.ledgerFile,null);
   if(!oldLedger)throw Error('MIGRATION_LEDGER_MISSING');
   if(oldLedger.threadId!==binding.threadId||oldLedger.sessionId!==binding.sessionId)throw Error('LEDGER_BINDING_MISMATCH');
-  const sourceView=await ctx.sessionController.inspect(binding.sessionId);
+  const sourceView=await inspectSession(ctx, binding.sessionId);
   if(sourceView.events.some(event=>event.type==='tool/call'||event.type==='tool/result'))throw Error('OPERATION_HISTORY_REHOME_UNSUPPORTED');
   const suffix=createHash('sha256').update(targetPath.toLowerCase()).digest('hex').slice(0,12);
   const newSessionId=binding.sessionId+'-r'+suffix;
@@ -68,7 +69,7 @@ export async function migrateBinding({ctx,configFile,bindingsFile,binding,worksp
   saveJournal(file,journal);
   try{
     if(!ctx.sessions.get(newSessionId))await ctx.sessionController.create({sessionId:newSessionId,workspaceId:workspace.id,agentPreset:'cordis'});
-    const found=await ctx.sessionController.resolveAgent(newSessionId);
+    const found=await resolveSessionAgent(ctx, newSessionId);
     if(found.error)throw Error('RESOLVE_'+found.error.code);
     if(found.agent.status==='running')throw Error('SESSION_BUSY');
     if(path.resolve(found.agent.session.header.cwd).toLowerCase()!==path.resolve(targetPath).toLowerCase())throw Error('MIGRATION_TARGET_WORKSPACE_CHANGED');
@@ -85,7 +86,7 @@ export async function migrateBinding({ctx,configFile,bindingsFile,binding,worksp
       appendToLiveSession(found.agent.session,{source:binding.threadId,messages:messages.slice(offset,offset+1000)},validate,{preserveIds:true});
     }
     alignIdleAgent(found.agent,found.agent.session.snapshotEvents());
-    await ctx.sessionPersistence.flush();
+    await flushSessions(ctx, found.agent.session);
     if(ctx.agents?.get(binding.sessionId)?.status==='running')throw Error('SESSION_BUSY');
     const source=ctx.sessions.get(binding.sessionId);
     if(source){

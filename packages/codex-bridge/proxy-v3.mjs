@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import readline from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
-import {Ledger, atomicJson, readJson, responseItem, notifications, mergeTurns, mergeTimelinePage, pageRows, readInjected, PREFIX, hash, codexId} from './history.mjs';
+import {Ledger, atomicJson, readJson, responseItem, notifications, mergeTurns, mergeTimelinePage, pageRows, readInjected, PREFIX, codexId} from './history.mjs';
 import {REVISION, incomingMessages, persistBinding, TextOutbox} from './text-sync.mjs';
 import {OperationOutbox} from './operation-sync.mjs';
 import {TurnCache} from './turn-cache.mjs';
@@ -13,6 +13,7 @@ import {registerBridgeOwner} from '../dsh-plugin/src/state.mjs';
 import {resolveNativeCli} from './src/native-cli.mjs';
 import {resolveRollout} from './rollout-source.mjs';
 import {ensureSidebarIndex} from './sidebar-index.mjs';
+import {pushPublicText} from './forward-sync.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = process.env.DSH_BRIDGE_CONFIG ?? path.join(root, 'config-v3.json');
@@ -21,6 +22,7 @@ const serverMode = args.includes('app-server') && !args.some(x => ['generate-ts'
 if(serverMode){const release=registerBridgeOwner(configFile);process.once('exit',release);}
 const config = readJson(configFile);
 if (!config?.nativeCli || !Array.isArray(config.bindings)) throw Error('INVALID_BRIDGE_CONFIG');
+const antigravityOnly = config.antigravityOnly === true;
 
 // Never rewrite a live rollout on startup. The preflight refuses legacy oversized IDs.
 
@@ -52,6 +54,7 @@ if (!serverMode) {
     registered: b.registered !== false,
     archived: !!b.archived,
     lastPushError: null,
+    antigravityConversationId: b.antigravityConversationId,
   }));
   const byThread = new Map(states.map(s => [s.threadId, s]));
   const bootstrapOnly=process.env.DSH_BRIDGE_BOOTSTRAP_ONLY==='1';
@@ -74,7 +77,7 @@ if (!serverMode) {
   // Codex chats get their own DSH mirror; unrelated chats are never implicitly claimed.
   async function autoRegister(thread) {
     const tid=thread?.id;
-    if(bootstrapOnly||!tid||!syncEnabled()||!settings().autoBind||thread.ephemeral||typeof thread.source==='object')return;
+    if(antigravityOnly||bootstrapOnly||!tid||!syncEnabled()||!settings().autoBind||thread.ephemeral||typeof thread.source==='object')return;
     // thread/start may describe a disposable draft. Discovery will register it
     // after a real message has materialized its durable native history.
     if(!resolveRollout(thread.path)){draftCandidates.set(tid,thread);return;}
@@ -112,6 +115,10 @@ if (!serverMode) {
     for(const row of rows){
       if(!syncEnabled())return;
       const b=byThread.get(row.id);
+      if(antigravityOnly){
+        if(b){b.archived=!!row.archived;b.rolloutPath=row.rollout_path??b.rolloutPath;}
+        continue;
+      }
       if(!b){
         if(!row.archived&&settings().autoBind&&['cli','vscode','app-server','desktop'].includes(row.source)&&row.rollout_path&&fs.existsSync(row.rollout_path))
           await autoRegister({id:row.id,path:row.rollout_path,cwd:row.cwd,title:row.title,source:row.source});
@@ -139,6 +146,7 @@ if (!serverMode) {
 
   const state = () => ({
     version: 3,
+    ...(antigravityOnly && {mode: 'antigravity-receive'}),
     bridgeRevision: REVISION,
     runtimeVersion: "0.2.0",
     recordedAt: new Date().toISOString(),
@@ -156,6 +164,7 @@ if (!serverMode) {
       archived: !!s.archived,
       lastPushError: s.lastPushError,
       lastOperationError:s.lastOperationError??null,
+      ...(s.antigravityConversationId && {antigravityReceiveError: s.antigravityReceiveError ?? null}),
       loaded: s.loaded,
       active: s.active,
       committedMessages: s.ledger.committed().reduce((n, b) => n + b.messages.length, 0),
@@ -255,12 +264,51 @@ if (!serverMode) {
     return false;
   }
 
-  // DSH -> Codex for one binding: pull the bound session snapshot and inject what Codex has not seen.
+  async function stageAntigravity(binding) {
+    const id = binding.antigravityConversationId;
+    if (id == null) return;
+    try {
+      if (typeof config.antigravityProfile !== 'string' || !path.isAbsolute(config.antigravityProfile) ||
+          typeof id !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id) ||
+          states.some(other => other !== binding && typeof other.antigravityConversationId === 'string' &&
+            other.antigravityConversationId.toLowerCase() === id.toLowerCase())) {
+        throw Error('ANTIGRAVITY_INVALID_BINDING');
+      }
+      const file = path.join(config.antigravityProfile, 'conversations', id + '.db');
+      const revision = JSON.stringify([file, file + '-wal'].map(name => {
+        const stat = fs.statSync(name, {throwIfNoEntry: false});
+        return stat && [stat.size, stat.mtimeMs, stat.ctimeMs];
+      }));
+      if (revision !== binding.antigravityRevision) {
+        const {readAntigravityHistory} = await import('./antigravity-history.mjs');
+        const messages = readAntigravityHistory(file, id).filter(message => !message.imported).map(message => ({
+          ...message, id: codexId('antigravity:' + id, message.id),
+        }));
+        binding.ledger.stage(messages);
+        binding.antigravityRevision = revision;
+      }
+      binding.antigravityReceiveError = null;
+    } catch (error) {
+      binding.antigravityReceiveError = error.message;
+    }
+  }
+
+  async function readDshSnapshot(sessionId) {
+    const token = fs.readFileSync(config.dshTokenFile, 'utf8').trim();
+    const response = await fetch(config.dshUrl + '/snapshot?sessionId=' + encodeURIComponent(sessionId), {method: 'POST', headers: {authorization: 'Bearer ' + token}, body: '{}', signal: AbortSignal.timeout(4000)});
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      throw Error('DSH_SNAPSHOT_' + response.status + (bodyText ? ' ' + bodyText.slice(0,120) : ''));
+    }
+    return response.json();
+  }
+
+  // Both sources use the same per-thread writer and durable receipt ledger.
   async function pump(binding) {
     if (!syncEnabled()) return;
     if (closed || !initialized || Date.now()<bootGraceUntil || binding.active || binding.archived || (bootstrapOnly&&initialThreads.has(binding.threadId))) return;
     try {
-      if (binding.origin === 'dsh' && !binding.registered) {
+      if (!antigravityOnly && binding.origin === 'dsh' && !binding.registered) {
         await dsh('/register', {threadId: binding.threadId, sessionId: binding.sessionId});
         binding.registered=true;persistBinding(configFile,binding);
       }
@@ -269,50 +317,71 @@ if (!serverMode) {
         if(barrier.thread?.status?.type==='active') return;
         binding.rolloutPath=barrier.thread?.path??binding.rolloutPath;binding.uncertain=false;
       }
-      const token = fs.readFileSync(config.dshTokenFile, 'utf8').trim();
-      const response = await fetch(config.dshUrl + '/snapshot?sessionId=' + encodeURIComponent(binding.sessionId), {method: 'POST', headers: {authorization: 'Bearer ' + token}, body: '{}', signal: AbortSignal.timeout(4000)});
-      if (!response.ok) {
-        const bodyText = await response.text().catch(() => '');
-        throw Error('DSH_SNAPSHOT_' + response.status + (bodyText ? ' ' + bodyText.slice(0,120) : ''));
+      let dshError = null;
+      if (!antigravityOnly) try {
+        const view = await readDshSnapshot(binding.sessionId);
+        if (process.env.DSH_BRIDGE_DEBUG === '1' && String(binding.threadId).startsWith('01a16d9d')) {
+          process.stderr.write(`DBG pump ${binding.threadId.slice(0,8)} dsh=${view.agentStatus} pending=${binding.ledger.data.batches.filter(b=>b.state==='pending').length} codexActive=${binding.active} loaded=${binding.loaded}\n`);
+        }
+        if (!syncEnabled() || binding.active) return;
+        if (view.agentStatus !== 'running') {
+          let incoming = incomingMessages(view, binding.sessionId, binding.identitySessionId);
+          // Optional sync boundary: never replay everything that was missed
+          // while the bridge was offline; only messages at/after this moment.
+          const since = config.syncSince ? Date.parse(config.syncSince) : NaN;
+          if (Number.isFinite(since)) incoming = incoming.filter(m => (m.time ?? 0) >= since);
+          binding.ledger.stage(incoming);
+        } else if (!binding.antigravityConversationId) {
+          // While a DSH turn is still streaming, only the user's prompt is
+          // stable. Push it immediately; the in-progress assistant reply
+          // stays out until the turn finishes (otherwise we read half text).
+          let incoming = incomingMessages(view, binding.sessionId, binding.identitySessionId).filter(m => m.role === 'user');
+          const since = config.syncSince ? Date.parse(config.syncSince) : NaN;
+          if (Number.isFinite(since)) incoming = incoming.filter(m => (m.time ?? 0) >= since);
+          binding.ledger.stage(incoming);
+        }
+      } catch (error) {
+        if (!binding.antigravityConversationId) throw error;
+        dshError = error.message;
       }
-      const view = await response.json();
-      if (!syncEnabled() || binding.active || view.agentStatus === 'running') return;
-      const messages = incomingMessages(view, binding.sessionId, binding.identitySessionId);
-
-      const known = new Map(binding.ledger.data.batches.flatMap(b => b.messages.map(m => [m.id, m])));
-      for(const message of messages){const old=known.get(message.id);if(old&&(old.role!==message.role||old.text!==message.text))throw Error('DSH_MESSAGE_CHANGED');}
-      const unseen = messages.filter(m => !known.has(m.id));
-      const groups = [];
-      let group = [];
-      const flush = () => { if (group.length) { groups.push(group); group = []; } };
-      for (const m of unseen) { if (m.role === 'user') flush(); group.push(m); if (m.role === 'assistant') flush(); }
-      flush();
-      for (const msgs of groups) {
-        const turnId = 'dsh-link-' + hash(msgs.map(m => m.id).join('\0')).slice(0, 40);
-        binding.ledger.data.batches.push({turnId, acceptedAt: Date.now(), messages: msgs, state: 'pending'});
-      }
-      if (groups.length) binding.ledger.save();
+      if (!syncEnabled() || binding.active) return;
+      await stageAntigravity(binding);
       // Retry every batch that is still pending, including ones interrupted by a restart.
       for (const batch of binding.ledger.data.batches.filter(b => b.state === 'pending')) {
         if(!syncEnabled()||binding.active)return;
         // A freshly restarted backend only knows threads it has opened; load it before injecting.
         if (!binding.loaded) {
-          try { const resumed=await request('thread/resume', {threadId: binding.threadId, excludeTurns: true}); binding.rolloutPath=resumed.thread?.path??binding.rolloutPath; binding.loaded = true; }
+          try {
+            const resumed = await request('thread/resume', {threadId: binding.threadId, excludeTurns: true});
+            binding.rolloutPath = resumed.thread?.path ?? binding.rolloutPath;
+            binding.loaded = true;
+            if (resumed.thread?.status?.type === 'active') { binding.active = true; return; }
+          }
           catch (error) { throw Error('THREAD_LOAD_FAILED: ' + error.message); }
         }
         if (!Object.hasOwn(batch, 'anchorTurnId')) { const native = binding.rolloutPath && fs.existsSync(binding.rolloutPath) ? await allNativeTurns(binding) : []; batch.anchorTurnId = native.at(-1)?.id ?? null; binding.ledger.save(); }
-        const present = await readInjected(binding.rolloutPath, new Set(batch.messages.map(m => m.id)));
+        const expected = new Set(batch.messages.map(m => m.id));
+        const present = await readInjected(binding.rolloutPath, expected);
+        for (const message of batch.messages) {
+          const saved = present.get(message.id);
+          if (saved && (saved.role !== message.role || saved.text !== message.text)) throw Error('CODEX_HISTORY_RECEIPT_CHANGED');
+        }
         const missing = batch.messages.filter(m => !present.has(m.id));
         if(!syncEnabled()||binding.active)return;
-        if (missing.length) { await request('thread/inject_items', {threadId: binding.threadId, items: missing.map(responseItem)}); nativeTurnsCache.invalidate(binding.threadId); }
+        if (missing.length) {
+          await request('thread/inject_items', {threadId: binding.threadId, items: missing.map(responseItem)});
+          nativeTurnsCache.invalidate(binding.threadId);
+          const saved = await readInjected(binding.rolloutPath, new Set(missing.map(m => m.id)));
+          if (missing.some(m => saved.get(m.id)?.role !== m.role || saved.get(m.id)?.text !== m.text)) throw Error('CODEX_HISTORY_RECEIPT_PENDING');
+        }
         binding.ledger.commit(batch);
         for (const n of notifications(binding.threadId, batch)) output(n);
         binding.delivered += batch.messages.length;
       }
       if(!binding.sidebarVerified)binding.sidebarVerified=ensureSidebarIndex(config.codexStateDb,binding.threadId,binding.ledger.committed());
-      binding.lastError = null;
+      binding.lastError = dshError;
       const creationJob=reverseJobs[binding.sessionId];
-      if(binding.origin==='dsh' && creationJob && !creationJob.nameSet) {
+      if(!antigravityOnly && binding.origin==='dsh' && creationJob && !creationJob.nameSet) {
         await request('thread/name/set',{threadId:binding.threadId,name:binding.title});
         creationJob.nameSet=true;creationJob.state='bound';atomicJson(reverseJobsFile,reverseJobs);
       }
@@ -328,7 +397,7 @@ if (!serverMode) {
   // Persist a creation intent immediately, so a retry reuses the same Codex thread.
   let lastReverse=0;
   async function reverseBind(){
-    if(!syncEnabled()||!settings().reverseBind||Date.now()-lastReverse<(config.discoveryMs??60000))return;
+    if(antigravityOnly||!syncEnabled()||!settings().reverseBind||Date.now()-lastReverse<(config.discoveryMs??60000))return;
     lastReverse=Date.now();
     let items;
     try{items=(await dsh('/sessions')).items??[];}catch(error){discoveryError='DSH_DISCOVERY: '+error.message;save();return;}
@@ -366,6 +435,7 @@ if (!serverMode) {
 
   async function pumpAll() {
     if(!syncEnabled())return;
+    for (const binding of states) { if (closed) return; await pumpSafe(binding); }
     for(const [tid,draft] of draftCandidates){
       if(!resolveRollout(draft.path))continue;
       try{const current=await request('thread/read',{threadId:tid,includeTurns:false});await autoRegister(current.thread);}
@@ -373,8 +443,23 @@ if (!serverMode) {
     }
     await sweepArchive();
     await reverseBind();
-    for (const binding of states) { if (closed) return; await pump(binding); }
   }
+
+  // Lightweight frequent pass for message delivery: the discovery sweep above
+  // walks every Codex/DSH session and can take tens of seconds, which kept
+  // missing the short idle windows when a DSH turn had just finished.
+  async function pumpSafe(binding){
+    if(binding.busy)return;
+    binding.busy=true;
+    try{await pump(binding);}finally{binding.busy=false;}
+  }
+  let fastBusy=false;
+  const fastTimer=setInterval(async()=>{
+    if(fastBusy||closed)return;
+    fastBusy=true;
+    try{for(const binding of states){ if(closed)return; await pumpSafe(binding); }}finally{fastBusy=false;}
+  }, config.fastPumpMs ?? 2000);
+  fastTimer.unref?.();
 
   let pumpInFlight = null;
   const enqueue = () => {
@@ -405,7 +490,7 @@ if (!serverMode) {
     }catch(error){b.lastOperationError=error.message;}
   }
   async function flushPush(){
-    if(bootstrapOnly||closed||!initialized||forwardBusy||!syncEnabled())return;
+    if(antigravityOnly||bootstrapOnly||closed||!initialized||forwardBusy||!syncEnabled())return;
     forwardBusy=true;
     try{
       for(const b of states){
@@ -415,22 +500,11 @@ if (!serverMode) {
           if(b.threadId===config.legacyForwardThreadId)continue;
           let box=outboxes.get(b.threadId);
           if(!box){box=new TextOutbox(b.ledger.file+'.forward.json',b.threadId);outboxes.set(b.threadId,box);}
-          await box.scan(b.rolloutPath);if(!box.data.pending.length)continue;
-          const snapshot=await dsh('/snapshot?sessionId='+encodeURIComponent(b.sessionId));
-          if(!syncEnabled())return;
-          if(snapshot.agentStatus==='running')continue;
-          const existing=new Map(snapshot.messages.map(m=>[m.id,m]));
-          box.forget(new Set(box.data.pending.filter(m=>box.receipted(m,existing)).map(m=>m.id)));
-          while(box.data.pending.length){
-            if(!syncEnabled())return;
-            const batch=box.data.pending.slice(0,100);
-            await dsh('/append',{sessionId:b.sessionId,source:'codex:'+b.threadId,messages:batch});
-            const receipt=await dsh('/snapshot?sessionId='+encodeURIComponent(b.sessionId));
-            const persisted=new Map(receipt.messages.map(m=>[m.id,m]));
-            if(batch.some(m=>{const stored=persisted.get(box.importedId(m.id));return !stored||stored.role!==m.role||stored.text!==m.text;}))throw Error('DSH_APPEND_NOT_READABLE: pending messages retained');
-            box.forget(new Set(batch.map(m=>m.id)));
-          }
-          b.lastPushError=null;
+          await box.scan(b.rolloutPath);
+          const result = await pushPublicText({pending: box.data.pending, receipt: box.receipted.bind(box), forget: box.forget.bind(box),
+            source: 'codex:' + b.threadId, sessionId: b.sessionId, enabled: syncEnabled, dsh});
+          if (!result.deferred) b.lastPushError = result.conflicts || result.oversized
+            ? `DSH_FORWARD_PENDING: ${result.conflicts} conflicts, ${result.oversized} oversized` : null;
         }catch(error){b.lastPushError=error.message;}
         finally{await flushOperations(b);}
       }
@@ -472,6 +546,9 @@ if (!serverMode) {
       if (x.result?.thread && !byThread.has(x.result.thread.id)) void autoRegister(x.result.thread);
       const binding = byThread.get(original?.params?.threadId);
       if (binding) {
+        if(antigravityOnly && !x.error && ['thread/archive','thread/unarchive'].includes(original.method)){
+          binding.archived=original.method==='thread/archive';
+        }
         if (['thread/resume', 'thread/read'].includes(original.method) && x.result?.thread) {
           const t = x.result.thread;
           binding.rolloutPath = t.path ?? binding.rolloutPath;

@@ -5,8 +5,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture,write} from './support.mjs';
 import {readJson,atomicJson} from '../packages/dsh-plugin/src/state.mjs';
-import {compareVersions,selectRelease,checkForUpdate,applyPendingUpdate,download,digest,SOURCE,updateEnabled} from '../updater/update.mjs';
+import {compareVersions,selectRelease,checkForUpdate,applyPendingUpdate,download,digest,SOURCE,updateEnabled,currentUpgradeOptions} from '../updater/update.mjs';
 import {unpackWindowsBundle} from '../updater/archive.mjs';
+
+test('upgrade uses current valid native path and endpoint instead of stale installation values',t=>{
+  const f=fixture(t),native=path.join(f.dir,'current','codex.exe'),old=path.join(f.dir,'previous','codex.exe'),configFile=path.join(f.dir,'config.json');
+  write(native,'fixture');write(old,'also still exists');
+  const value=JSON.stringify({nativeCli:native,dshUrl:'http://127.0.0.1:23456',pluginPort:23457,bindings:[{threadId:'retained'}]});write(configFile,value);
+  const plan={configFile,native:old,port:19389,pluginPort:19390,runtime:f.dir};const result=currentUpgradeOptions(plan);
+  assert.equal(result.native,native);assert.equal(result.port,23456);assert.equal(result.pluginPort,23457);assert.equal(fs.readFileSync(configFile,'utf8'),value);
+  for(const dshUrl of ['https://127.0.0.1:23456','http://example.com','http://user:pass@127.0.0.1:23456','http://127.0.0.1:23456/other']){
+    write(configFile,JSON.stringify({nativeCli:native,dshUrl}));assert.throws(()=>currentUpgradeOptions(plan),/UNSAFE_UPGRADE_ENDPOINT/);
+  }
+});
 
 function bundle(t){
   const f=fixture(t),runtime=path.join(f.dir,'runtime'),version='0.3.4-preview.1',source=path.join(f.dir,'source');

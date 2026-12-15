@@ -14,6 +14,13 @@ test('CLI rotation keeps an existing hint, resolves removed vendor paths and ref
  fs.unlinkSync(newer);assert.throws(()=>resolveNativeCli(old,{cacheDir}),/NATIVE_CLI_MISSING/);
 });
 const compiler=path.join(process.env.WINDIR??'C:/Windows','Microsoft.NET/Framework64/v4.0.30319/csc.exe');
+
+test('deleted cache and package paths recover from installed app metadata without accepting the wrapper',t=>{
+ const f=fixture(t),cacheDir=path.join(f.dir,'empty-cache'),old=path.join(f.dir,'WindowsApps/old/app/resources/codex.exe'),current=path.join(f.dir,'WindowsApps/new/app/resources/codex.exe');write(current,'official fixture');
+ assert.equal(resolveNativeCli(old,{cacheDir,packageLookup:()=>current}),current);
+ const wrapper=path.join(f.dir,'Codex-DSH-Runtime.exe');write(wrapper,'wrapper');assert.throws(()=>resolveNativeCli(old,{cacheDir,packageLookup:()=>wrapper}),/NATIVE_CLI_MISSING/);
+ assert.throws(()=>resolveNativeCli(old,{cacheDir,packageLookup:()=>null}),/NATIVE_CLI_MISSING/);
+});
 test('compiled launcher uses its resolved CLI for both preflight and proxy when configuration paths are stale',{
  skip:process.platform!=='win32'||!process.env.CODEX_TEST_CLI||!fs.existsSync(compiler)
 },async t=>{

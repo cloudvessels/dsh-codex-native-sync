@@ -49,10 +49,25 @@ export function assertMigrationSettled(configFile) {
   const journal=readJson(configFile+'.migration-journal.json',null);
   if(journal?.phase==='prepared')throw Error('MIGRATION_RECOVERY_REQUIRED: start DSH before restarting the bridge');
 }
-export function registerBridgeOwner(configFile) {
+export function assertCompatibleBridgeOwner(configFile, mode = 'proxy') {
+  const folder = configFile + '.owners';
+  if (!fs.existsSync(folder)) return;
+  for (const name of fs.readdirSync(folder)) {
+    if (!/^\d+\.json$/.test(name)) continue;
+    const owner = readJson(path.join(folder, name), {});
+    if (!processAlive(owner.pid)) continue;
+    if (mode === 'forward' || owner.mode === 'forward') throw Error('FORWARD_WRITER_ALREADY_ACTIVE');
+  }
+}
+
+export function registerBridgeOwner(configFile, mode = 'proxy') {
   const unlock=acquireBindingLock(configFile);
   const file=path.join(configFile+'.owners',process.pid+'.json');
-  try { assertMigrationSettled(configFile); atomicJson(file,{pid:process.pid}); }
+  try {
+    assertMigrationSettled(configFile);
+    assertCompatibleBridgeOwner(configFile, mode);
+    atomicJson(file, {pid: process.pid, mode});
+  }
   finally { unlock(); }
   return () => { try { fs.unlinkSync(file); } catch(error){if(error.code!=='ENOENT')throw error;} };
 }

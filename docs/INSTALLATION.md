@@ -53,13 +53,29 @@ node setup.mjs --profile "$profileDir" --runtime "$runtimeDir" --native-cli "$na
 node setup.mjs --runtime "$runtimeDir" --activate
 ```
 
-这一步通过原生 Codex 接口登记并安装本地插件，核对启用状态，再设置用户级 `CODEX_CLI_PATH`。从 0.3.8 起，完整安装不自动启动辅助 MCP 服务；后台同步由桥接承担，不依赖 MCP 握手。配置修改只针对本套件的插件与市场项，并检查其他有效配置没有变化；已有其他启动入口时会停止。
+这一步通过原生 Codex 接口登记本地插件并核对启用状态。新安装使用原生启动和独立正向进程。只有已验证旧桥接可用的环境才可使用 `--legacy-bridge`。检测到 Codex Desktop Primary Runtime、Windows 桌面 26.1117.4957.0 或更新版本，或者无法确认桌面运行时，安装器会在修改启动设置前拒绝该选项。
 
 原生后台调用只处理配置和插件登记，不发送聊天、不启动模型生成。
 
-新的启动入口一般需在新启动的进程中生效。正常退出并重新打开 Codex、DSH 后，执行 README 的桌面验收；不要把 `activated` 当成双向同步验收通过。
+打开 DSH 后，按 README 启动独立进程并验收已绑定聊天的正向同步。兼容的旧桥接环境重开两端后可验收双向同步、新聊天接入和归档跟随。
 
-默认自动接入 Codex 新聊天；DSH 新聊天反向接入和归档跟随默认关闭，可在「Codex 同步」设置页开启。已绑定的聊天始终按总开关进行双向文字同步。
+### 新版 Windows Codex 桌面双向同步
+
+支持 `CODEX_APP_SERVER_WS_URL` 的 Codex 桌面版本，可以手动接入本机中转。以下示例使用与安装器默认通道端口不同的 `19391`。先正常退出 Codex，停掉使用同一份配置的独立 `native-forward.mjs` 进程，再启动中转。
+
+```powershell
+$bridgeDir = Join-Path $runtimeDir 'suite\packages\codex-bridge'
+$bridgeConfig = Join-Path $runtimeDir 'data\config-v3.json'
+node (Join-Path $bridgeDir 'ws-relay.mjs') 19391 $bridgeConfig
+```
+
+确认 `<运行目录>/data/ws-relay.log` 显示 `listening 19391` 后，将 Windows 用户环境变量 `CODEX_APP_SERVER_WS_URL` 设为 `ws://127.0.0.1:19391`，再从收到该环境变量的桌面会话重新打开 Codex。必要时重新登录 Windows。保留原生 Codex 的 CLI 入口。用一条已绑定的测试聊天，从两端分别发送一句，检查对方的原聊天是否收到。`ws-relay-watchdog.ps1` 可接替直接运行的中转，参数为 `-Config <共享库配置路径> -Port 19391`。退出中转前，先在退出 Codex 后移除这个用户环境变量，再启动原生 Codex。
+
+### Antigravity 项目聊天
+
+Antigravity 工具为手动接入项，沿用现有 `AGY_CONFIG` 绑定文件及 DSH 共享库。将 `AGY_CONFIG` 指向包含 `antigravityProfile` 和 `bindings` 的本机配置，将 `DSH_BRIDGE_CONFIG` 指向上述 `$bridgeConfig`，运行 `node (Join-Path $bridgeDir 'antigravity-offline-sync.mjs')`。绑定将 `antigravityConversationId` 和 `threadId` 对应起来。欲让已有 Codex 绑定接收 Antigravity 消息，再在对应 DSH 桥接绑定中填入同一个 `antigravityConversationId`，并指定 `antigravityProfile`。两份配置都只保存在本机。启用后先用测试会话确认两个方向的文字和项目归属。
+
+DSH 写回默认在 Antigravity 完全退出后执行。在 DSH 配置所在目录创建空文件 `antigravity-auto-reload.on`，可启用实验性刷新。只有检测到空闲且冷却期已过才写入和刷新，刷新会重载 Antigravity 的全部窗口。删除这个空文件恢复退出后补齐。项目自动发现会为未绑定的 Antigravity 项目聊天建 DSH 镜像。Codex 侧仍需分配对应绑定。
 
 ## 4. 回滚
 

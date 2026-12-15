@@ -26,7 +26,19 @@ class Runtime {
  static string ResolveNative(string root){
   string hint=Path.Combine(root,"native.path");if(File.Exists(hint)){string p=File.ReadAllText(hint).Trim();if(File.Exists(p)&&!String.Equals(p,System.Reflection.Assembly.GetExecutingAssembly().Location,StringComparison.OrdinalIgnoreCase))return p;}
   string cache=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"OpenAI","Codex","bin");
-  return Directory.Exists(cache)?Directory.GetDirectories(cache).Select(d=>Path.Combine(d,"codex.exe")).Where(File.Exists).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault():null;
+  string cached=Directory.Exists(cache)?Directory.GetDirectories(cache).Select(d=>Path.Combine(d,"codex.exe")).Where(File.Exists).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault():null;
+  if(cached!=null)return cached;
+  try{
+   var spec=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"runtime.json")));
+   string resolver=Path.Combine(root,"suite","packages","codex-bridge","src","native-cli.mjs");
+   string prior=File.Exists(hint)?File.ReadAllText(hint).Trim():Path.Combine(cache,"missing","codex.exe");
+   using(var p=Process.Start(new ProcessStartInfo((string)spec["node"],Args(new[]{resolver,prior})){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true})){
+    var output=p.StandardOutput.ReadToEndAsync();var error=p.StandardError.ReadToEndAsync();
+    if(!p.WaitForExit(7000)){try{p.Kill();}catch{}return null;}Task.WaitAll(output,error);
+    string resolved=output.Result.Trim();if(p.ExitCode==0&&Path.IsPathRooted(resolved)&&File.Exists(resolved)&&String.Equals(Path.GetFileName(resolved),"codex.exe",StringComparison.OrdinalIgnoreCase))return resolved;
+   }
+  }catch{}
+  return null;
  }
  static void Record(string root,string mode,string reason){try{var data=new Dictionary<string,object>{{"at",DateTime.UtcNow.ToString("o")},{"mode",mode},{"reason",reason},{"runtimeVersion","0.2.0"},{"pid",Process.GetCurrentProcess().Id}};File.WriteAllText(Path.Combine(root,"last-launch.json"),new JavaScriptSerializer().Serialize(data));}catch{}}
  static bool Ready(Dictionary<string,object> spec,string specFile,out string reason){

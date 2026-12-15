@@ -3,7 +3,7 @@ import path from 'node:path';
 import {atomicJson, readJson, PREFIX, hash, codexId} from './history.mjs';
 import {resolveRollout, rolloutRecords} from './rollout-source.mjs';
 
-export const REVISION = '0.3.9-history-receipt';
+export const REVISION = '0.4.0';
 
 export function incomingMessages(view, sessionId, identitySessionId = sessionId) {
   if (view.targetSessionId !== sessionId) throw Error('DSH_BINDING_MISMATCH');
@@ -77,6 +77,14 @@ export class TextOutbox {
   }
   forget(ids) { this.data.pending = this.data.pending.filter(m => !ids.has(m.id)); this.save(); }
   importedId(id) { return 'shared-chat-' + hash('codex:' + this.threadId + '\0' + id); }
+  reconcile(existing) {
+    const acknowledged=[],ready=[],conflicts=[];
+    for(const message of this.data.pending){
+      try{(this.receipted(message,existing)?acknowledged:ready).push(message);}
+      catch(error){if(error.message!=='DSH_FORWARD_MESSAGE_CHANGED')throw error;conflicts.push(message);}
+    }
+    return {acknowledged,ready,conflicts};
+  }
   receipted(message, existing) {
     // Initial historical imports used the same original message ID with the
     // bare thread source. Recognize that exact identity when rescanning a file.

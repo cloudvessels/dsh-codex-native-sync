@@ -9,7 +9,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {readRelease} from './release.mjs';
 import {installDshPackage} from './installer/dsh-package.mjs';
@@ -70,20 +69,10 @@ function installRuntime(runtimeDir) {
     return;
   }
   if (dry) {
-    record('Codex 桥接', true, `[dry] 将把 CODEX_CLI_PATH 指向 ${exe}`);
+    record('Codex 桥接', true, `[dry] 已找到 ${exe}；正式接入由 setup.mjs --activate 完成`);
     return;
   }
-  try {
-    if (process.platform === 'win32') {
-      execFileSync('setx', ['CODEX_CLI_PATH', exe], {stdio: 'ignore'});
-    } else {
-      record('Codex 桥接', false, `非 Windows 需手动设置环境变量 CODEX_CLI_PATH=${exe}`);
-      return;
-    }
-    record('Codex 桥接', true, `CODEX_CLI_PATH=${exe}（需正常退出并重开 Codex 一次）`);
-  } catch (error) {
-    record('Codex 桥接', false, `设置环境变量失败：${error.message}`);
-  }
+  record('Codex 桥接', false, '此旧安装工具只核对运行库文件。请用 setup.mjs --activate 接入并保留原生启动。');
 }
 
 function verify() {
@@ -98,11 +87,6 @@ function verify() {
   } else if (dry) {
     console.log('\n预演通过；没有复制文件、修改 profile 或设置环境变量。');
     console.log('这只证明本次输入通过检查，不表示两端已经安装或连接。');
-  } else {
-    console.log('\n两侧登记步骤已完成，尚未验证实际同步。接下来需要：');
-    console.log('   1) 正常退出 Codex，再打开一次（让桥接接管 CLI）');
-    console.log('   2) 重启 DSH（让插件加载）');
-    console.log('   然后按 README 第 3 步逐项验证。');
   }
 }
 
