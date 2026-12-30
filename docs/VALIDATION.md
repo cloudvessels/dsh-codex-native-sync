@@ -1,5 +1,19 @@
 # 修复审查与安装验证
 
+## v0.5.0 Windows 预览版（2026-12-30）
+
+[源码提交 a02bc92](https://github.com/cloudvessels/dsh-codex-native-sync/commit/a02bc922ad16221738be72ec08cc9db70e198458) · [发布包与校验值](https://github.com/cloudvessels/dsh-codex-native-sync/releases/tag/v0.5.0)
+
+| 验证范围 | 结果 |
+| --- | --- |
+| Windows 源码和解压后的 x64 包 | 分别通过 95 项测试，均无跳过。使用独立 DSH `0.4.1-alpha.1` 环境及 Codex CLI `0.178.0-alpha.5`。 |
+| [桥接回归](https://github.com/cloudvessels/dsh-codex-native-sync/actions/runs/52729519257) | Windows、Ubuntu、macOS 三项通过。此工作流运行可移植测试，缺少客户端依赖的用例会跳过。 |
+| [DSH 兼容性](https://github.com/cloudvessels/dsh-codex-native-sync/actions/runs/52729519197) | 版本解析和九项临时 profile 验收全部通过。三个系统分别验证 DSH `0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1`。 |
+| 0.4.0 → 0.5.0 升级准备与回滚 | 隔离目录中验证预编译运行库、同步脚本、原有绑定和账本，回滚后旧桥接文件恢复。此次升级演练未接管日用客户端启动入口。 |
+| 公开下载 | 匿名下载两个压缩包、`SHA256SUMS.txt` 和 `release-manifest.json`，四个文件与构建结果逐字节一致。 |
+
+以上结果不覆盖另一台干净电脑上的三端桌面联动，也未测定所有版本在前台的刷新延迟。首次接入请逐方向核对真实测试消息。
+
 ## 0.3.5-preview.1 可选操作记录（2026-10-27）
 
 - 59 项测试通过，0 失败、0 跳过；覆盖默认关闭、启停代次、不倒灌旧历史、新聊天第一条快速操作、持久化配对/队列、截断、去重、原生格式和关闭后停止同步。
