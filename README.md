@@ -31,6 +31,7 @@ Windows 使用者选择带 `windows-x64` 的 Release 附件，其中附带运行
 
 | 套件源码版本 | DSH 插件 | Codex 组件 |
 |---|---|---|
+| 0.5.0 | `dsh-codex-link` 0.2.0 | `dsh-codex-bridge` 0.5.0 |
 | 0.4.0 | `dsh-codex-link` 0.2.0 | `dsh-codex-bridge` 0.4.0 |
 | 0.3.9-preview.1 | `dsh-codex-link` 0.1.5 | `dsh-codex-bridge` 0.3.9-preview.1 |
 | 0.3.8-preview.1 | `dsh-codex-link` 0.1.5 | `dsh-codex-bridge` 0.3.8-preview.1 |
@@ -135,7 +136,11 @@ node packages/codex-bridge/native-forward.mjs '<实际 bridge-config.json>' --wa
 
 独立进程处理 Codex → DSH 文字，也可发现新的 Codex 聊天并建立 DSH 绑定。DSH → Codex 的原聊天写入和操作记录由桥接承担。结果保存在连接配置同目录的 `native-forward-status.json`。
 
-Gemini 任务可以通过 [文字文件交接](docs/GEMINI.md) 加入现有的 DSH 会话。0.4.0 的这条路径需要人工导出和上传，适合迁移或续接任务。
+Gemini 任务可以通过 [文字文件交接](docs/GEMINI.md) 加入现有的 DSH 会话。这条路径需要人工导出和上传，适合迁移或续接任务。
+
+### 可选的 Antigravity 同步
+
+Windows 版可[接入本机 Antigravity 项目](docs/INSTALLATION.md#antigravity-项目聊天)。0.5.0 支持在匹配的项目中发现新会话、从 Codex 更新标题，并在异常中断时交接进度。图片和其他附件不会随文字复制。建议先用独立的测试项目验证两个方向，启用前备份三端数据。
 
 ### 自动更新
 

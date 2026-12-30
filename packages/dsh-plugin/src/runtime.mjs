@@ -10,10 +10,15 @@ export async function runtime(anchor) {
     load('@deepseek-ai/dsh-session-format-catalog/message-projections'),
     load('@deepseek-ai/cordis'),
   ]);
+  const store=s.Session?.fromRestore?null:await load('@deepseek-ai/dsh-session-store');
   function validate(header,events,inheritedEventCount=0){
     const canonical={...header,delegationDepth:header.delegationDepth??0,isSeeded:header.isSeeded??false};
     f.restoreReleasedV4Artifact({header:canonical,events,inheritedEventCount},s.KNOWN_SESSION_EVENT_TYPES);
-    s.Session.fromRestore(canonical.id,structuredClone(events),structuredClone(canonical),inheritedEventCount,'detached',p.currentSessionMessageProjections);
+    if(s.Session?.fromRestore){
+      s.Session.fromRestore(canonical.id,structuredClone(events),structuredClone(canonical),inheritedEventCount,'detached',p.currentSessionMessageProjections);
+    }else if(store?.validateSessionLog){
+      store.validateSessionLog(structuredClone(canonical),structuredClone(events),inheritedEventCount,'detached',p.currentSessionMessageProjections);
+    }else throw Error('DSH_SESSION_VALIDATOR_UNAVAILABLE');
   }
-  return {load,validate,...s,Context:c.Context};
+  return {load,validate,...s,default:s.default??store?.default,...(store?.Session?{Session:store.Session}:{}),Context:c.Context};
 }

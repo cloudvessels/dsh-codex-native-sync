@@ -53,7 +53,7 @@ test('partial rows, disabled partial tails, output limits and wrong thread files
   const other=path.join(f.dir,'other.jsonl');write(other,JSON.stringify({type:'session_meta',payload:{id:'other'}})+'\n');assert.throws(()=>f.box.scan(other,true),/SOURCE_MISMATCH/);
 });
 test('native operation events validate, deduplicate after restore, and do not echo as assistant chat',{skip:!anchor},async t=>{
-  const f=await nativeFixture(t),session=f.native.sessions.create('operation-session',{meta:{cwd:f.dir}}),step={id:'call-native',name:'exec_command',arguments:'{"cmd":"echo safe"}',result:'safe',isError:false};
+  const f=await nativeFixture(t),session=f.createSession('operation-session',{meta:{cwd:f.dir}}),step={id:'call-native',name:'exec_command',arguments:'{"cmd":"echo safe"}',result:'safe',isError:false};
   const batch={source:'codex:thread',steps:[step]};assert.equal(appendOperations(session,batch,f.r.validate).appendedSteps,1);
   f.r.validate(session.header,session.snapshotEvents(),0);assert.equal(appendOperations(session,batch,f.r.validate).appendedSteps,0);
   assert.equal(session.snapshotEvents().filter(e=>e.type==='tool/call').length,1);assert.equal(session.snapshotEvents().filter(e=>e.type==='tool/result').length,1);

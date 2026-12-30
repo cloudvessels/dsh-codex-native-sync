@@ -8,13 +8,13 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {StringDecoder} from 'node:string_decoder';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = process.argv[3] ?? process.env.DSH_BRIDGE_CONFIG ?? path.join(root, 'config-v3.json');
 const port = Number(process.argv[2] ?? 19390);
 const logFile = path.join(path.dirname(configFile), 'ws-relay.log');
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
 const frameLimit = 128 * 1024 * 1024;
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid relay port');
 fs.accessSync(configFile, fs.constants.R_OK);
@@ -23,13 +23,47 @@ function log(message) {
   try { fs.appendFileSync(logFile, new Date().toISOString() + ' ' + message + '\n'); } catch {}
 }
 
-function encodeFrame(text, opcode = 1) {
-  const payload = Buffer.from(text, 'utf8');
-  const len = payload.length;
-  const head = len < 126 ? Buffer.from([0x80 | opcode, len])
-    : len < 65536 ? Buffer.concat([Buffer.from([0x80 | opcode, 126]), Buffer.from([len >> 8, len & 255])])
-    : Buffer.concat([Buffer.from([0x80 | opcode, 127]), Buffer.from([0, 0, 0, 0, len >>> 24, (len >> 16) & 255, (len >> 8) & 255, len & 255])]);
-  return Buffer.concat([head, payload]);
+function encodeFrameHeader(len, opcode = 1, fin = true) {
+  const first = (fin ? 0x80 : 0) | (opcode & 0x0f);
+  if (len < 126) return Buffer.from([first, len]);
+  if (len < 65536) {
+    const head = Buffer.allocUnsafe(4);
+    head[0] = first;
+    head[1] = 126;
+    head.writeUInt16BE(len, 2);
+    return head;
+  }
+  const head = Buffer.allocUnsafe(10);
+  head[0] = first;
+  head[1] = 127;
+  head.writeBigUInt64BE(BigInt(len), 2);
+  return head;
+}
+
+function writeFrame(socket, payload, opcode = 1, fin = true) {
+  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+  const head = encodeFrameHeader(buf.length, opcode, fin);
+  try {
+    const ok1 = socket.write(head);
+    if (!buf.length) return ok1;
+    return socket.write(buf) && ok1;
+  } catch {
+    return false;
+  }
+}
+
+function utf8SafeCutoff(buf) {
+  if (!buf.length) return 0;
+  let end = buf.length;
+  if (buf[end - 1] === 0x0d) end -= 1;
+  let back = 0;
+  while (back < 3 && end - back > 0 && (buf[end - back - 1] & 0xc0) === 0x80) back++;
+  if (end - back > 0) {
+    const lead = buf[end - back - 1];
+    const needed = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+    if (back + 1 < needed) end -= (back + 1);
+  }
+  return end;
 }
 
 function attachFrames(socket, onMessage, onClose) {
@@ -37,7 +71,7 @@ function attachFrames(socket, onMessage, onClose) {
   let fragments = [];
   let fragmentBytes = 0;
   socket.on('data', chunk => {
-    buffer = Buffer.concat([buffer, chunk]);
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
     while (buffer.length >= 2) {
       const fin = (buffer[0] & 0x80) !== 0;
       const opcode = buffer[0] & 0x0f;
@@ -60,11 +94,13 @@ function attachFrames(socket, onMessage, onClose) {
       let payload = buffer.subarray(offset, offset + len);
       if (masked) {
         const mask = buffer.subarray(maskOffset, maskOffset + 4);
-        payload = Buffer.from(payload.map((byte, index) => byte ^ mask[index % 4]));
+        const unmasked = Buffer.allocUnsafe(payload.length);
+        for (let i = 0; i < payload.length; i++) unmasked[i] = payload[i] ^ mask[i & 3];
+        payload = unmasked;
       }
       buffer = buffer.subarray(offset + len);
       if (opcode === 8) { try { socket.end(); } catch {} onClose?.(); return; }
-      if (opcode === 9) { try { socket.write(encodeFrame(payload.toString('utf8'), 10)); } catch {} continue; }
+      if (opcode === 9) { writeFrame(socket, payload, 10, true); continue; }
       if (opcode === 10) continue;
       if (opcode === 0) {
         fragments.push(payload);
@@ -75,10 +111,10 @@ function attachFrames(socket, onMessage, onClose) {
       }
       if (fragmentBytes > frameLimit) { socket.destroy(); return; }
       if (fin) {
-        const text = Buffer.concat(fragments).toString('utf8');
+        const full = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments);
         fragments = [];
         fragmentBytes = 0;
-        onMessage(text);
+        onMessage(full);
       }
     }
   });
@@ -86,7 +122,10 @@ function attachFrames(socket, onMessage, onClose) {
   socket.on('error', () => onClose?.());
 }
 
+const STREAM_FLUSH_BYTES = 8 * 1024 * 1024;
+
 function handleClient(socket) {
+  try { socket.setNoDelay(true); } catch {}
   const child = spawn(process.execPath, [path.join(root, 'proxy-v3.mjs'), 'app-server', '--analytics-default-enabled'], {
     env: {...process.env, DSH_BRIDGE_CONFIG: configFile},
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -94,33 +133,97 @@ function handleClient(socket) {
   });
   let closed = false;
   const closeChild = () => { if (closed) return; closed = true; try { child.kill(); } catch {} };
-  let pending = '';
-  const decoder = new StringDecoder('utf8');
+  child.stdin.on('error', err => log('proxy stdin error: ' + err.message));
+  child.stdout.on('error', err => log('proxy stdout error: ' + err.message));
+  child.on('error', err => { log('proxy spawn error: ' + err.message); closeChild(); try { socket.end(); } catch {} });
+
+  let chunks = [];
+  let totalBytes = 0;
+  let streaming = false;
+  let paused = false;
+  const sendWithBackpressure = (buf, opcode, fin) => {
+    const ok = writeFrame(socket, buf, opcode, fin);
+    if (!ok && !paused && !closed) {
+      paused = true;
+      child.stdout.pause();
+      socket.once('drain', () => {
+        paused = false;
+        if (!closed) child.stdout.resume();
+      });
+    }
+  };
+  const flushFragment = () => {
+    if (!totalBytes) return;
+    const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
+    const cut = utf8SafeCutoff(combined);
+    if (cut <= 0) return;
+    const out = combined.subarray(0, cut);
+    const rest = combined.subarray(cut);
+    chunks = rest.length ? [rest] : [];
+    totalBytes = rest.length;
+    sendWithBackpressure(out, streaming ? 0 : 1, false);
+    streaming = true;
+  };
   child.stdout.on('data', chunk => {
-    pending += decoder.write(chunk);
-    let index;
-    while ((index = pending.indexOf('\n')) >= 0) {
-      const line = pending.slice(0, index).trim();
-      pending = pending.slice(index + 1);
-      if (line) { try { socket.write(encodeFrame(line)); } catch {} }
+    if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk);
+    let offset = 0;
+    while (offset < chunk.length) {
+      const nl = chunk.indexOf(0x0a, offset);
+      if (nl >= 0) {
+        const piece = chunk.subarray(offset, nl);
+        if (piece.length) { chunks.push(piece); totalBytes += piece.length; }
+        let payload = totalBytes === 0 ? Buffer.alloc(0) : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes));
+        chunks = [];
+        totalBytes = 0;
+        if (payload.length > 0 && payload[payload.length - 1] === 0x0d) payload = payload.subarray(0, payload.length - 1);
+        if (streaming) {
+          sendWithBackpressure(payload, 0, true);
+          streaming = false;
+        } else if (payload.length > 0) {
+          sendWithBackpressure(payload, 1, true);
+        }
+        offset = nl + 1;
+      } else {
+        const piece = chunk.subarray(offset);
+        if (piece.length) { chunks.push(piece); totalBytes += piece.length; }
+        if (totalBytes >= STREAM_FLUSH_BYTES) flushFragment();
+        return;
+      }
     }
   });
   child.stderr.on('data', chunk => log('proxy stderr: ' + chunk.toString('utf8').trim().slice(0, 400)));
-  child.on('error', error => { log('proxy startup error: ' + error.message); socket.destroy(); });
-  child.stdin.on('error', () => socket.destroy());
   child.on('exit', (code, signal) => { log('proxy exit ' + code + ' ' + signal); closeChild(); try { socket.end(); } catch {} });
-  attachFrames(socket, text => {
-    for (const line of text.split('\n')) {
-      if (line.trim()) child.stdin.write(line.trim() + '\n');
+  attachFrames(socket, payload => {
+    if (closed || child.stdin.destroyed || !payload.length) return;
+    let start = 0;
+    while (start < payload.length) {
+      const nl = payload.indexOf(0x0a, start);
+      let slice = nl >= 0 ? payload.subarray(start, nl) : payload.subarray(start);
+      let a = 0, b = slice.length;
+      while (a < b && (slice[a] === 0x20 || slice[a] === 0x09 || slice[a] === 0x0d)) a++;
+      while (b > a && (slice[b - 1] === 0x20 || slice[b - 1] === 0x09 || slice[b - 1] === 0x0d)) b--;
+      if (b > a) {
+        try {
+          child.stdin.write(slice.subarray(a, b));
+          child.stdin.write('\n');
+        } catch {}
+      }
+      if (nl < 0) break;
+      start = nl + 1;
     }
   }, closeChild);
   log('client connected, proxy pid=' + child.pid);
 }
 
-http.createServer((request, response) => {
+process.on('uncaughtException', err => log('uncaughtException: ' + (err?.stack ?? err)));
+process.on('unhandledRejection', err => log('unhandledRejection: ' + (err?.stack ?? err)));
+
+const server = http.createServer((request, response) => {
   response.writeHead(426, {'content-type': 'text/plain'});
   response.end('websocket only');
-}).on('upgrade', (request, socket) => {
+});
+server.on('error', err => log('server error: ' + err.message));
+server.on('upgrade', (request, socket) => {
   // The desktop app-server client is local. Browser origins must never open a
   // command channel, and the explicit Host check rejects DNS-rebinding names.
   if (request.headers.origin !== undefined || ![`127.0.0.1:${port}`, `localhost:${port}`].includes(request.headers.host)) {

@@ -49,11 +49,16 @@ export async function apply(ctx, options = {}) {
     }
   }
 
-  function registerBinding(tid, sid) {
+  function registerBinding(tid, sid, {rebind = false} = {}) {
     if (typeof tid !== 'string' || typeof sid !== 'string' || !tid || !sid) throw Error('INVALID_BINDING');
     const previous = bindings.get(tid);
     if (previous && previous !== sid) throw Error('BINDING_CONFLICT');
-    for (const [other, value] of bindings) if (value === sid && other !== tid) throw Error('SESSION_ALREADY_BOUND');
+    for (const [other, value] of [...bindings]) {
+      if (value === sid && other !== tid) {
+        if (!rebind) throw Error('SESSION_ALREADY_BOUND');
+        bindings.delete(other);
+      }
+    }
     bindings.set(tid, sid);
     atomicJson(bindingsPath, {version: 2, bindings: [...bindings].map(([threadId, sessionId]) => ({threadId, sessionId}))});
     return {threadId: tid, sessionId: sid};
@@ -199,6 +204,38 @@ export async function apply(ctx, options = {}) {
   const watcher = legacyEnabled?fs.watch(sourceFile, schedule):null;
   watcher?.on('error', error => { legacy.lastError = error.message; save(); });
 
+  async function resolveTargetWorkspace(dir) {
+    try {
+      if (codexStateDb && fs.existsSync(codexStateDb)) {
+        const {DatabaseSync} = await import('node:sqlite');
+        const db = new DatabaseSync(codexStateDb, {readOnly: true});
+        let projects, roots;
+        try {
+          projects = db.prepare('select id, name from projects').all();
+          roots = db.prepare('select project_id, path, position from project_roots order by position').all();
+        } finally { db.close(); }
+        const norm = p => String(p ?? '').replace(/^[\\/]{2}\?[\\/]/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        const target = norm(dir);
+        const list = roots.map(row => ({
+          projectId: row.project_id,
+          path: norm(row.path),
+          rawPath: String(row.path ?? '').replace(/^[\\/]{2}\?[\\/]/, ''),
+          name: projects.find(p => p.id === row.project_id)?.name ?? null,
+        })).filter(r => r.path && r.name);
+        const match = list.filter(r => target === r.path || target.startsWith(r.path + '/')).sort((a, b) => b.path.length - a.path.length)[0];
+        if (match) {
+          const existing = (ctx.workspaceRegistry.list?.() ?? []).find(w => w?.title === match.name);
+          if (existing) return existing;
+          const primary = list.find(r => r.projectId === match.projectId)?.rawPath || match.rawPath;
+          return await ctx.workspaceRegistry.create(primary, match.name);
+        }
+      }
+    } catch (error) {
+      ctx.logger?.warn?.('resolveTargetWorkspace fallback: ' + error.message);
+    }
+    return await ctx.workspaceRegistry.create(dir, path.basename(dir));
+  }
+
   async function ensureSession({threadId: tid, cwd, title: wanted}) {
     if (!settings().enabled) throw Error('SYNC_PAUSED');
     if (!tid) throw new Error('THREAD_ID_REQUIRED');
@@ -209,7 +246,7 @@ export async function apply(ctx, options = {}) {
     const dir = cwd || project;
     if(!dir||!path.isAbsolute(dir))throw Error('WORKSPACE_PATH_REQUIRED');
     fs.mkdirSync(dir, {recursive: true});
-    const workspace = await ctx.workspaceRegistry.create(dir, path.basename(dir));
+    const workspace = await resolveTargetWorkspace(dir);
     await ctx.sessionController.create({sessionId, workspaceId: workspace.id, agentPreset: 'cordis'});
     try {
       const live = ctx.sessions.get(sessionId);
@@ -330,7 +367,7 @@ export async function apply(ctx, options = {}) {
       else if (url.pathname === '/claim') throw Error('IMPLICIT_CLAIM_DISABLED');
       else if (url.pathname === '/register') {
         await inspectSession(ctx, parsed.sessionId);
-        out = registerBinding(parsed.threadId, parsed.sessionId);
+        out = registerBinding(parsed.threadId, parsed.sessionId, {rebind: parsed.rebind === true});
       }
       else if (url.pathname === '/sessions') {
         const list = await ctx.sessionController.list({}, AbortSignal.timeout(8000));

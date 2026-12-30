@@ -3,7 +3,7 @@ import path from 'node:path';
 import {atomicJson, readJson, PREFIX, hash, codexId} from './history.mjs';
 import {resolveRollout, rolloutRecords} from './rollout-source.mjs';
 
-export const REVISION = '0.4.0';
+export const REVISION = '0.5.0';
 
 export function incomingMessages(view, sessionId, identitySessionId = sessionId) {
   if (view.targetSessionId !== sessionId) throw Error('DSH_BINDING_MISMATCH');
@@ -24,7 +24,8 @@ export function persistBinding(file, binding) {
   const value = {...old, threadId: binding.threadId, sessionId: binding.sessionId, title: binding.title ?? '',
     identitySessionId: binding.identitySessionId ?? old?.identitySessionId ?? binding.sessionId,
     sourceFile: binding.rolloutPath ?? old?.sourceFile, ledgerFile: binding.ledger.file,
-    origin: binding.origin ?? old?.origin ?? 'codex', archived: !!binding.archived, registered: binding.registered !== false};
+    origin: binding.origin ?? old?.origin ?? 'codex', archived: !!binding.archived, registered: binding.registered !== false,
+    ...(binding.antigravityConversationId ? {antigravityConversationId: binding.antigravityConversationId} : {})};
   if (old) rows[rows.indexOf(old)] = value; else rows.push(value);
   atomicJson(file, config);
 }
@@ -66,7 +67,7 @@ export class TextOutbox {
       if (String(p.id ?? '').startsWith(PREFIX)) continue;
       if (p.role === 'assistant' && !['commentary', 'final_answer'].includes(p.phase)) continue;
       const text = (p.content ?? []).filter(b => ['text', 'input_text', 'output_text'].includes(b.type)).map(b => b.text ?? '').join('').trim();
-      if (!text || (p.role === 'user' && /^\s*<(environment_context|external_codex_apps_open_page)>/.test(text))) continue;
+      if (!text || (p.role === 'user' && (/^\s*<(environment_context|external_codex_apps_open_page)>/.test(text) || /^\s*# AGENTS\.md instructions\b/.test(text)))) continue;
       const id = p.id ?? 'line-' + next.line;
       if (known.has(id)) continue;
       next.pending.push({id, role: p.role, text, time: Date.parse(row.timestamp) || 0}); known.add(id);

@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
-import readline from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {Ledger, atomicJson, readJson, responseItem, notifications, mergeTurns, mergeTimelinePage, pageRows, readInjected, PREFIX, codexId} from './history.mjs';
@@ -142,7 +141,33 @@ if (!serverMode) {
   const debugFile = path.join(root, 'data', 'bridge-v2-debug.log');
   const TRACE = process.env.DSH_BRIDGE_TRACE === '1';
   const debug = entry => { try { fs.mkdirSync(path.dirname(debugFile),{recursive:true}); if (fs.existsSync(debugFile) && fs.statSync(debugFile).size > 4 * 1024 * 1024) fs.truncateSync(debugFile, 0); fs.appendFileSync(debugFile, new Date().toISOString() + ' ' + JSON.stringify(entry) + '\n'); } catch {} };
-  const output = x => process.stdout.write(JSON.stringify(x) + '\n');
+  child.stdin.on('error', () => {});
+  process.stdout.on('error', () => {});
+  let stdoutPassthrough = false;
+  const stdoutQueue = [];
+  const writeStdoutLine = raw => {
+    if (stdoutPassthrough) stdoutQueue.push(raw);
+    else try { process.stdout.write(raw); } catch {}
+  };
+  const flushStdoutQueue = () => {
+    while (!stdoutPassthrough && stdoutQueue.length) {
+      try { process.stdout.write(stdoutQueue.shift()); } catch {}
+    }
+  };
+  let stdinPassthrough = false;
+  const stdinQueue = [];
+  const writeChildLine = raw => {
+    if (closed || child.stdin.destroyed) return;
+    if (stdinPassthrough) stdinQueue.push(raw);
+    else try { child.stdin.write(raw); } catch {}
+  };
+  const flushStdinQueue = () => {
+    while (!stdinPassthrough && stdinQueue.length) {
+      if (closed || child.stdin.destroyed) { stdinQueue.length = 0; return; }
+      try { child.stdin.write(stdinQueue.shift()); } catch {}
+    }
+  };
+  const output = x => writeStdoutLine(JSON.stringify(x) + '\n');
 
   const state = () => ({
     version: 3,
@@ -183,7 +208,7 @@ if (!serverMode) {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => { pending.delete(id); reject(Error('OUTCOME_UNKNOWN: ' + method)); }, 20000);
       pending.set(id, {resolve, reject, timeout});
-      child.stdin.write(JSON.stringify({id, method, params}) + '\n');
+      writeChildLine(JSON.stringify({id, method, params}) + '\n');
     });
   }
 
@@ -194,18 +219,30 @@ if (!serverMode) {
     try{return await request('thread/turns/list',params);}
     finally{const next=internalHistoryQueue.shift();if(next)next();else internalHistoryActive--;}
   }
-  async function allNativeTurns(binding) {
+  async function allNativeTurns(binding, {light = false} = {}) {
+    const fetchAll = async itemsView => {
+      let rows = [], cursor = null;
+      do {
+        const p = await historyRequest({threadId: binding.threadId, limit: 100, sortDirection: 'asc', itemsView, ...(cursor ? {cursor} : {})});
+        rows.push(...p.data);
+        if (p.nextCursor === cursor && cursor) throw Error('NATIVE_CURSOR_STALLED');
+        cursor = p.nextCursor;
+        if (rows.length > 20000) throw Error('HISTORY_TOO_LARGE');
+      } while (cursor);
+      return rows;
+    };
+    if (light) return fetchAll('notLoaded');
     return nativeTurnsCache.get(binding.threadId, async () => {
-    let rows = [], cursor = null;
-    do {
-      const p = await historyRequest({threadId: binding.threadId, limit: 100, sortDirection: 'asc', itemsView: 'full', ...(cursor ? {cursor} : {})});
-      rows.push(...p.data);
-      if (p.nextCursor === cursor && cursor) throw Error('NATIVE_CURSOR_STALLED');
-      cursor = p.nextCursor;
-      if (rows.length > 20000) throw Error('HISTORY_TOO_LARGE');
-    } while (cursor);
-    return rows;
+      try { return await fetchAll('full'); }
+      catch (error) {
+        if (!String(error?.message || '').includes('OVERSIZED_INTERNAL_RESPONSE')) throw error;
+        return fetchAll('notLoaded');
+      }
     });
+  }
+  async function latestNativeTurnId(binding) {
+    const p = await historyRequest({threadId: binding.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded'});
+    return p.data?.[0]?.id ?? null;
   }
 
   async function decorateRequest(x) {
@@ -216,8 +253,10 @@ if (!serverMode) {
     if (!committed.length) return false;
     if(x.method==='thread/timeline/list'){
       const page=await request(x.method,p);
-      const native=await allNativeTurns(binding);
-      const interruptedEnds=new Map(native.filter(t=>t.status==='interrupted'||t.status==='failed').map(t=>[t.id,t.items.at(-1)?.id]));
+      const native=await allNativeTurns(binding,{light:true});
+      const lastItemInPage=new Map();
+      for(const e of page.data??[])if(e.type==='item'&&e.item?.id)lastItemInPage.set(e.turnId,e.item.id);
+      const interruptedEnds=new Map(native.filter(t=>t.status==='interrupted'||t.status==='failed').map(t=>[t.id,t.items?.at(-1)?.id??lastItemInPage.get(t.id)]));
       output({id:x.id,result:mergeTimelinePage(page,committed,new Set(native.map(t=>t.id)),interruptedEnds)});
       return true;
     }
@@ -320,9 +359,6 @@ if (!serverMode) {
       let dshError = null;
       if (!antigravityOnly) try {
         const view = await readDshSnapshot(binding.sessionId);
-        if (process.env.DSH_BRIDGE_DEBUG === '1' && String(binding.threadId).startsWith('01a16d9d')) {
-          process.stderr.write(`DBG pump ${binding.threadId.slice(0,8)} dsh=${view.agentStatus} pending=${binding.ledger.data.batches.filter(b=>b.state==='pending').length} codexActive=${binding.active} loaded=${binding.loaded}\n`);
-        }
         if (!syncEnabled() || binding.active) return;
         if (view.agentStatus !== 'running') {
           let incoming = incomingMessages(view, binding.sessionId, binding.identitySessionId);
@@ -359,7 +395,7 @@ if (!serverMode) {
           }
           catch (error) { throw Error('THREAD_LOAD_FAILED: ' + error.message); }
         }
-        if (!Object.hasOwn(batch, 'anchorTurnId')) { const native = binding.rolloutPath && fs.existsSync(binding.rolloutPath) ? await allNativeTurns(binding) : []; batch.anchorTurnId = native.at(-1)?.id ?? null; binding.ledger.save(); }
+        if (!Object.hasOwn(batch, 'anchorTurnId')) { batch.anchorTurnId = binding.rolloutPath && fs.existsSync(binding.rolloutPath) ? await latestNativeTurnId(binding) : null; binding.ledger.save(); }
         const expected = new Set(batch.messages.map(m => m.id));
         const present = await readInjected(binding.rolloutPath, expected);
         for (const message of batch.messages) {
@@ -371,7 +407,15 @@ if (!serverMode) {
         if (missing.length) {
           await request('thread/inject_items', {threadId: binding.threadId, items: missing.map(responseItem)});
           nativeTurnsCache.invalidate(binding.threadId);
-          const saved = await readInjected(binding.rolloutPath, new Set(missing.map(m => m.id)));
+          // The native response can precede the rollout flush. Wait for the
+          // original receipts rather than immediately injecting the batch again.
+          const sent = new Set(missing.map(m => m.id));
+          let saved = await readInjected(binding.rolloutPath, sent);
+          for (const ms of [50, 100, 200, 400, 800, 1600]) {
+            if (closed || saved.size === sent.size) break;
+            await new Promise(resolve => setTimeout(resolve, ms));
+            saved = await readInjected(binding.rolloutPath, sent);
+          }
           if (missing.some(m => saved.get(m.id)?.role !== m.role || saved.get(m.id)?.text !== m.text)) throw Error('CODEX_HISTORY_RECEIPT_PENDING');
         }
         binding.ledger.commit(batch);
@@ -396,41 +440,68 @@ if (!serverMode) {
 
   // Persist a creation intent immediately, so a retry reuses the same Codex thread.
   let lastReverse=0;
+  const projectMapFile = path.join(path.dirname(configFile), 'antigravity-project-chats.json');
+  const agyConfigFile = process.env.AGY_CONFIG ?? path.join(path.dirname(path.dirname(path.dirname(configFile))), 'CodexAntigravitySync', 'data', 'config.json');
   async function reverseBind(){
     if(antigravityOnly||!syncEnabled()||!settings().reverseBind||Date.now()-lastReverse<(config.discoveryMs??60000))return;
     lastReverse=Date.now();
     let items;
     try{items=(await dsh('/sessions')).items??[];}catch(error){discoveryError='DSH_DISCOVERY: '+error.message;save();return;}
     const bound=new Set(states.map(s=>s.sessionId));
+    const projEntries = Array.isArray(readJson(projectMapFile, [])) ? readJson(projectMapFile, []) : [];
+    const projBySid = new Map(projEntries.filter(e => e?.sessionId && e?.conversationId).map(e => [e.sessionId, e]));
+    let projMapDirty = false;
     for(const s of items){
       if(!syncEnabled())return;
       const sid=String(s.sessionId??'');
-      if(!sid||bound.has(sid)||sid.startsWith('codexhist-')||sid.startsWith('codex-')||sid.startsWith('shared-chat-probe-')||s.running||s.blank||s.archived||s.parentSessionId||s.delegationDepth>0)continue;
+      const agEntry = projBySid.get(sid);
+      const isStandardDsh = sid && !sid.startsWith('codexhist-') && !sid.startsWith('codex-') && !sid.startsWith('shared-chat-probe-');
+      if(!sid||bound.has(sid)||(!isStandardDsh && !agEntry)||s.running||s.blank||s.archived||s.parentSessionId||s.delegationDepth>0)continue;
       try{
         const snapshot=await dsh('/snapshot?sessionId='+encodeURIComponent(sid));
         if(!syncEnabled())return;
-        if(snapshot.agentStatus==='running'||!incomingMessages(snapshot,sid).length)continue;
+        if(snapshot.agentStatus==='running')continue;
+        if(!agEntry && !incomingMessages(snapshot,sid).length)continue;
+        if(agEntry && !(snapshot.messages||[]).length)continue;
         let job=reverseJobs[sid];
         if(!job){
-          const made=await request('thread/start',{cwd:s.cwd||root,historyMode:'paginated',ephemeral:false});
+          const made=await request('thread/start',{cwd:agEntry?.cwd||s.cwd||root,historyMode:'paginated',ephemeral:false});
           if(!made.thread?.id)throw Error('THREAD_CREATE_FAILED');
           job=reverseJobs[sid]={threadId:made.thread.id,sourceFile:made.thread.path,state:'created'};
           atomicJson(reverseJobsFile,reverseJobs);
         }
         const tid=job.threadId,ledgerDir=config.ledgerDir??path.join(root,'data','ledgers');
-        const binding={threadId:tid,sessionId:sid,title:s.title||snapshot.title||'[DSH] '+sid.slice(0,8),
+        const binding={threadId:tid,sessionId:sid,title:agEntry?.title||s.title||snapshot.title||'[DSH] '+sid.slice(0,8),
           ledger:new Ledger(path.join(ledgerDir,tid+'.json'),tid,sid),rolloutPath:job.sourceFile,
           loaded:!!(job.state==='created'&&!fs.existsSync(job.sourceFile??'')),active:false,uncertain:false,
-          delivered:0,lastError:null,lastPushError:null,lastSyncAt:null,origin:'dsh',archived:false,registered:false};
+          delivered:0,lastError:null,lastPushError:null,lastSyncAt:null,origin:'dsh',archived:false,registered:false,
+          ...(agEntry ? {antigravityConversationId: agEntry.conversationId} : {})};
         persistBinding(configFile,binding);states.push(binding);byThread.set(tid,binding);bound.add(sid);
-        await dsh('/register',{threadId:tid,sessionId:sid});
+        await dsh('/register',{threadId:tid,sessionId:sid,rebind:!!agEntry});
         binding.registered=true;persistBinding(configFile,binding);
+        if(agEntry && fs.existsSync(agyConfigFile)){
+          try{
+            const agyCfg=readJson(agyConfigFile,null);
+            if(agyCfg?.bindings && !agyCfg.bindings.some(x=>x.threadId===tid)){
+              agyCfg.bindings.push({threadId:tid,sessionId:'antigravity:'+agEntry.conversationId,origin:'dsh',
+                sourceFile:binding.rolloutPath||'',ledgerFile:path.join(path.dirname(agyConfigFile),'ledgers',tid+'.json'),
+                antigravityConversationId:agEntry.conversationId});
+              atomicJson(agyConfigFile,agyCfg);
+            }
+          }catch{}
+        }
         // Injection itself materializes a fresh rollout; querying turns beforehand cannot.
-        await pump(binding);
+        await pumpSafe(binding);
         if(binding.lastError)throw Error(binding.lastError);
-        job.state='bound';atomicJson(reverseJobsFile,reverseJobs);save();
+        job.state='bound';atomicJson(reverseJobsFile,reverseJobs);
+        if(agEntry){
+          const idx=projEntries.findIndex(e=>e.sessionId===sid);
+          if(idx>=0){projEntries.splice(idx,1);projMapDirty=true;}
+        }
+        save();
       }catch(error){discoveryError='REVERSE_BIND '+sid+': '+error.message;save();}
     }
+    if(projMapDirty){try{atomicJson(projectMapFile,projEntries);}catch{}}
   }
 
   async function pumpAll() {
@@ -521,64 +592,200 @@ if (!serverMode) {
   }
 
   async function desktop(x) {
-    try { if (await decorateRequest(x)) return; observeRequest(x); child.stdin.write(JSON.stringify(x) + '\n'); }
+    try { if (await decorateRequest(x)) return; observeRequest(x); writeChildLine(JSON.stringify(x) + '\n'); }
     catch (error) { output({id: x.id, error: {code: -32000, message: 'DSH bridge: ' + error.message}}); }
   }
 
-  const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
-  input.on('line', line => {
-    let x; try { x = JSON.parse(line); } catch { child.stdin.write(line + '\n'); return; }
-    if (TRACE) debug({t:'in',id:x.id??null,m:x.method??null,at:Date.now()});
-    void desktop(x).catch(error => { save(); });
+  const MAX_JSON_LINE_BYTES = 64 * 1024 * 1024;
+  function createLineReader(stream, {maxBytes = MAX_JSON_LINE_BYTES, onLine, onPassthroughStart, onPassthroughChunk, onPassthroughEnd, onClose}) {
+    let chunks = [];
+    let totalBytes = 0;
+    let passthrough = false;
+    let ended = false;
+    const emitBufferedLine = tailBuf => {
+      let buf;
+      if (chunks.length === 0) {
+        buf = tailBuf;
+      } else {
+        if (tailBuf.length) chunks.push(tailBuf);
+        buf = Buffer.concat(chunks, totalBytes + tailBuf.length);
+        chunks = [];
+        totalBytes = 0;
+      }
+      if (buf.length > 0 && buf[buf.length - 1] === 0x0d) buf = buf.subarray(0, buf.length - 1);
+      onLine(buf.toString('utf8'));
+    };
+    const enterPassthrough = extraChunk => {
+      passthrough = true;
+      const headPreview = chunks.length ? chunks[0].subarray(0, 4096) : extraChunk.subarray(0, 4096);
+      onPassthroughStart?.(headPreview);
+      for (const c of chunks) onPassthroughChunk(c);
+      chunks = [];
+      totalBytes = 0;
+      if (extraChunk.length) onPassthroughChunk(extraChunk);
+    };
+    const onData = chunk => {
+      if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk);
+      let offset = 0;
+      while (offset < chunk.length) {
+        const nl = chunk.indexOf(0x0a, offset);
+        if (passthrough) {
+          if (nl >= 0) {
+            onPassthroughChunk(chunk.subarray(offset, nl + 1));
+            passthrough = false;
+            onPassthroughEnd?.();
+            offset = nl + 1;
+          } else {
+            onPassthroughChunk(chunk.subarray(offset));
+            return;
+          }
+        } else if (nl >= 0) {
+          const piece = chunk.subarray(offset, nl);
+          if (totalBytes + piece.length > maxBytes) {
+            enterPassthrough(chunk.subarray(offset, nl + 1));
+            passthrough = false;
+            onPassthroughEnd?.();
+          } else {
+            emitBufferedLine(piece);
+          }
+          offset = nl + 1;
+        } else {
+          const piece = chunk.subarray(offset);
+          if (totalBytes + piece.length > maxBytes) {
+            enterPassthrough(piece);
+          } else {
+            chunks.push(piece);
+            totalBytes += piece.length;
+          }
+          return;
+        }
+      }
+    };
+    const finish = () => {
+      if (ended) return;
+      ended = true;
+      if (passthrough) {
+        onPassthroughChunk(Buffer.from('\n'));
+        passthrough = false;
+        onPassthroughEnd?.();
+      } else if (totalBytes > 0) {
+        emitBufferedLine(Buffer.alloc(0));
+      }
+      onClose?.();
+    };
+    stream.on('data', onData);
+    stream.on('end', finish);
+    stream.on('close', finish);
+    return {
+      close() {
+        stream.off('data', onData);
+        stream.off('end', finish);
+        stream.off('close', finish);
+        finish();
+      },
+    };
+  }
+
+  const input = createLineReader(process.stdin, {
+    onLine: line => {
+      let x; try { x = JSON.parse(line); } catch { writeChildLine(line + '\n'); return; }
+      if (TRACE) debug({t:'in',id:x.id??null,m:x.method??null,at:Date.now()});
+      void desktop(x).catch(error => { save(); });
+    },
+    onPassthroughStart: () => {
+      stdinPassthrough = true;
+      debug({state: 'oversized-stdin-passthrough'});
+    },
+    onPassthroughChunk: buf => {
+      if (!closed && !child.stdin.destroyed) try { child.stdin.write(buf); } catch {}
+    },
+    onPassthroughEnd: () => {
+      stdinPassthrough = false;
+      flushStdinQueue();
+    },
+    onClose: () => {
+      closed = true; clearTimeout(timer); clearInterval(interval); clearInterval(heartbeat); clearInterval(forwardInterval); watcher?.close(); child.stdin.end();
+    },
   });
 
-  const backend = readline.createInterface({input: child.stdout, crlfDelay: Infinity});
-  backend.on('line', line => {
-    let x; try { x = JSON.parse(line); } catch { process.stdout.write(line + '\n'); return; }
-    if (TRACE) debug({t:'res',id:x.id??null,m:x.method??null,at:Date.now()});
-    const internal = pending.get(String(x.id));
-    if (x.id != null && internal) { clearTimeout(internal.timeout); pending.delete(String(x.id)); if (x.error) internal.reject(Error(JSON.stringify(x.error))); else internal.resolve(x.result); return; }
-    if (String(x.id ?? '').startsWith('dshbridge-internal-')) return;
-    if (x.id != null) {
-      const original = desktopPending.get(String(x.id));
-      desktopPending.delete(String(x.id));
-      if (original?.method === 'initialize' && !x.error) { initialized = true; bootGraceUntil=Date.now()+Math.max(0,config.startupGraceMs??0); debug({state: 'initialized'}); save(); schedule(); }
-      if (x.result?.thread && !byThread.has(x.result.thread.id)) void autoRegister(x.result.thread);
-      const binding = byThread.get(original?.params?.threadId);
-      if (binding) {
-        if(antigravityOnly && !x.error && ['thread/archive','thread/unarchive'].includes(original.method)){
-          binding.archived=original.method==='thread/archive';
+  let suppressBackendPassthrough = false;
+  createLineReader(child.stdout, {
+    onLine: line => {
+      let x; try { x = JSON.parse(line); } catch { writeStdoutLine(line + '\n'); return; }
+      if (TRACE) debug({t:'res',id:x.id??null,m:x.method??null,at:Date.now()});
+      const internal = pending.get(String(x.id));
+      if (x.id != null && internal) { clearTimeout(internal.timeout); pending.delete(String(x.id)); if (x.error) internal.reject(Error(JSON.stringify(x.error))); else internal.resolve(x.result); return; }
+      if (String(x.id ?? '').startsWith('dshbridge-internal-')) return;
+      if (x.id != null) {
+        const original = desktopPending.get(String(x.id));
+        desktopPending.delete(String(x.id));
+        if (original?.method === 'initialize' && !x.error) { initialized = true; bootGraceUntil=Date.now()+Math.max(0,config.startupGraceMs??0); debug({state: 'initialized'}); save(); schedule(); }
+        if (x.result?.thread && !byThread.has(x.result.thread.id)) void autoRegister(x.result.thread);
+        const binding = byThread.get(original?.params?.threadId);
+        if (binding) {
+          if(antigravityOnly && !x.error && ['thread/archive','thread/unarchive'].includes(original.method)){
+            binding.archived=original.method==='thread/archive';
+          }
+          if (['thread/resume', 'thread/read'].includes(original.method) && x.result?.thread) {
+            const t = x.result.thread;
+            binding.rolloutPath = t.path ?? binding.rolloutPath;
+            binding.loaded = true;
+            if (t.status?.type === 'active') binding.active = true; else if (t.status?.type === 'idle') binding.active = false;
+            if (Array.isArray(t.turns) && !original.params.excludeTurns && (original.method === 'thread/resume' || original.params.includeTurns === true)) t.turns = mergeTurns(t.turns, binding.ledger.turns(), 'asc', binding.ledger.committed());
+            for (const k of ['initialTurnsPage', 'turnsPage']) if (x.result[k]) x.result[k].data = mergeTurns(x.result[k].data, binding.ledger.turns(), 'desc', binding.ledger.committed());
+            save(); schedule();
+          }
+          if (x.error && ['turn/start', 'turn/addUserMessage', 'review/start'].includes(original.method)) binding.active = false;
         }
-        if (['thread/resume', 'thread/read'].includes(original.method) && x.result?.thread) {
-          const t = x.result.thread;
-          binding.rolloutPath = t.path ?? binding.rolloutPath;
-          binding.loaded = true;
-          if (t.status?.type === 'active') binding.active = true; else if (t.status?.type === 'idle') binding.active = false;
-          if (Array.isArray(t.turns) && !original.params.excludeTurns && (original.method === 'thread/resume' || original.params.includeTurns === true)) t.turns = mergeTurns(t.turns, binding.ledger.turns(), 'asc', binding.ledger.committed());
-          for (const k of ['initialTurnsPage', 'turnsPage']) if (x.result[k]) x.result[k].data = mergeTurns(x.result[k].data, binding.ledger.turns(), 'desc', binding.ledger.committed());
-          save(); schedule();
-        }
-        if (x.error && ['turn/start', 'turn/addUserMessage', 'review/start'].includes(original.method)) binding.active = false;
       }
-    }
-    if (x.params?.threadId && ['turn/started','turn/completed','item/completed','thread/compacted','thread/reverted'].includes(x.method)) nativeTurnsCache.invalidate(x.params.threadId);
-    const notifyBinding = byThread.get(x.params?.threadId);
-    if(x.method==='thread/closed')draftCandidates.delete(x.params?.threadId);
-    if (notifyBinding) {
-      if (x.method === 'turn/started') { notifyBinding.active = true; save(); }
-      if (x.method === 'item/completed' && x.params?.item) bufferPush(x.params.threadId, x.params.item);
-      if (x.method === 'turn/completed') { notifyBinding.active = false; schedule(); }
-      if (x.method === 'thread/status/changed') { notifyBinding.active = x.params.status?.type === 'active'; if (!notifyBinding.active) schedule(); }
-      if (x.method === 'thread/closed') notifyBinding.loaded = false;
-    }
-    output(x);
+      if (x.params?.threadId && ['turn/started','turn/completed','item/completed','thread/compacted','thread/reverted'].includes(x.method)) nativeTurnsCache.invalidate(x.params.threadId);
+      const notifyBinding = byThread.get(x.params?.threadId);
+      if(x.method==='thread/closed')draftCandidates.delete(x.params?.threadId);
+      if (notifyBinding) {
+        if (x.method === 'turn/started') { notifyBinding.active = true; save(); }
+        if (x.method === 'item/completed' && x.params?.item) bufferPush(x.params.threadId, x.params.item);
+        if (x.method === 'turn/completed') { notifyBinding.active = false; schedule(); }
+        if (x.method === 'thread/status/changed') { notifyBinding.active = x.params.status?.type === 'active'; if (!notifyBinding.active) schedule(); }
+        if (x.method === 'thread/closed') notifyBinding.loaded = false;
+      }
+      output(x);
+    },
+    onPassthroughStart: headPreview => {
+      const m = headPreview.toString('utf8').match(/"id"\s*:\s*(?:"([^"\\]*)"|(\d+))/);
+      const id = m ? (m[1] ?? m[2]) : null;
+      suppressBackendPassthrough = false;
+      if (id != null) {
+        const internal = pending.get(id);
+        if (internal) {
+          clearTimeout(internal.timeout);
+          pending.delete(id);
+          internal.reject(Error('OVERSIZED_INTERNAL_RESPONSE'));
+          suppressBackendPassthrough = true;
+        } else if (id.startsWith('dshbridge-internal-')) {
+          suppressBackendPassthrough = true;
+        } else {
+          desktopPending.delete(id);
+        }
+      }
+      if (!suppressBackendPassthrough) stdoutPassthrough = true;
+      debug({state: 'oversized-backend-passthrough', id, suppressed: suppressBackendPassthrough});
+    },
+    onPassthroughChunk: buf => {
+      if (!suppressBackendPassthrough) try { process.stdout.write(buf); } catch {}
+    },
+    onPassthroughEnd: () => {
+      suppressBackendPassthrough = false;
+      if (stdoutPassthrough) {
+        stdoutPassthrough = false;
+        flushStdoutQueue();
+      }
+    },
   });
 
   const heartbeat=setInterval(save,5000);heartbeat.unref();
   try { watcher=fs.watch(config.watchDir,(_,filename)=>{if(String(filename??'')==='control.json')schedule();}); } catch {}
   const interval = setInterval(schedule, config.reconcileMs ?? 30000);
   interval.unref();
-  input.on('close', () => { closed = true; clearTimeout(timer); clearInterval(interval); clearInterval(heartbeat); clearInterval(forwardInterval); watcher?.close(); child.stdin.end(); });
   child.on('exit', code => { closed = true; for (const p of pending.values()) { clearTimeout(p.timeout); p.reject(Error('BACKEND_EXITED')); } pending.clear(); clearTimeout(timer); clearInterval(interval); clearInterval(heartbeat); clearInterval(forwardInterval); watcher?.close(); save(); process.exitCode = code ?? 1; input.close(); process.stdin.destroy(); });
   process.on('SIGTERM', () => child.kill());
   process.on('SIGINT', () => child.kill());

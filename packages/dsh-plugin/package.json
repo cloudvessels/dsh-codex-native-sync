@@ -16,7 +16,7 @@
   ],
   "engines": {
     "node": ">=24.0.0",
-    "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || ^0.3.0-rc.2"
+    "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || ^0.3.0-rc.2 || ^0.4.0-rc.1"
   },
   "repository": {
     "type": "git",
@@ -35,7 +35,7 @@
   },
   "dsh": {
     "compatibility": {
-      "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || ^0.3.0-rc.2",
+      "dsh": "0.2.0-rc.2 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || ^0.3.0-rc.2 || ^0.4.0-rc.1",
       "dshReleases": {
         "0.2.0-rc.2": "unknown",
         "0.2.1-rc.2": "compatible",
@@ -44,7 +44,8 @@
         "0.2.1-rc.5": "compatible",
         "0.2.2-alpha.2": "incompatible",
         "0.2.2-rc.1": "compatible",
-        "0.3.0-rc.2": "compatible"
+        "0.3.0-rc.2": "compatible",
+        "0.4.0-rc.1": "compatible"
       },
       "dshOperations": {
         "0.2.0-rc.2": {

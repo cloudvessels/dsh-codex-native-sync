@@ -73,9 +73,11 @@ node (Join-Path $bridgeDir 'ws-relay.mjs') 19391 $bridgeConfig
 
 ### Antigravity 项目聊天
 
-Antigravity 工具为手动接入项，沿用现有 `AGY_CONFIG` 绑定文件及 DSH 共享库。将 `AGY_CONFIG` 指向包含 `antigravityProfile` 和 `bindings` 的本机配置，将 `DSH_BRIDGE_CONFIG` 指向上述 `$bridgeConfig`，运行 `node (Join-Path $bridgeDir 'antigravity-offline-sync.mjs')`。绑定将 `antigravityConversationId` 和 `threadId` 对应起来。欲让已有 Codex 绑定接收 Antigravity 消息，再在对应 DSH 桥接绑定中填入同一个 `antigravityConversationId`，并指定 `antigravityProfile`。两份配置都只保存在本机。启用后先用测试会话确认两个方向的文字和项目归属。
+Antigravity 工具为手动接入项，沿用现有 `AGY_CONFIG` 绑定文件及 DSH 共享库。将 `AGY_CONFIG` 指向包含 `antigravityProfile` 和 `bindings` 的本机配置，将 `DSH_BRIDGE_CONFIG` 指向上述 `$bridgeConfig`，运行 `node (Join-Path $bridgeDir 'antigravity-offline-sync.mjs')`。两份配置只保存在本机，先使用独立的测试会话验证项目归属与两个方向的文字。现有绑定按 `threadId` 和 `antigravityConversationId` 匹配。若更换路径，启动桥接和同步器时要使用相同的配置环境变量。
 
-DSH 写回默认在 Antigravity 完全退出后执行。在 DSH 配置所在目录创建空文件 `antigravity-auto-reload.on`，可启用实验性刷新。只有检测到空闲且冷却期已过才写入和刷新，刷新会重载 Antigravity 的全部窗口。删除这个空文件恢复退出后补齐。项目自动发现会为未绑定的 Antigravity 项目聊天建 DSH 镜像。Codex 侧仍需分配对应绑定。
+- 新接入时，反向发现以同步状态的起始时间为界。已有 `autoCreateSince` 设置保持有效。与本机项目路径匹配的新聊天可以建立三端绑定。用 `AGY_SYNC_SKIP_DIRS` 指定需跳过的路径片段，多项用分号隔开。
+- Codex 改名可同步到 Antigravity。同步器会在异常结束后尝试交接中断类别、操作数量与本地生成文件信息。附件、完整工具日志及私有推理不传输。
+- 默认等 Antigravity 退出后再写入其数据库。在 DSH 配置所在目录创建空文件 `antigravity-auto-reload.on` 可启用实验性实时回填和反向建聊，需要 Antigravity 在后台且无运行任务。刷新会重载所有 Antigravity 窗口。删除标记文件即可恢复退出后写入。
 
 ## 4. 回滚
 

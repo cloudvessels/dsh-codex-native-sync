@@ -30,7 +30,11 @@ test('real new session-query reads live public events without legacy controller 
   const f=await nativeFixture(t),module=await f.r.load('@deepseek-ai/dsh-session-query');
   if(typeof module.SessionQueryEngine?.prototype.observeSession!=='function'){t.skip('older query generation');return;}
   const controller=await f.r.load('@deepseek-ai/dsh-api-session-controller');assert.equal(typeof controller.default.prototype.inspect,'undefined');
-  f.native.sessions.create('query-fixture',{meta:{cwd:f.dir}});
+  f.createSession('query-fixture',{meta:{cwd:f.dir}});
+  if(module.default.inject?.includes('sessionProjections')){
+    const projections=await f.r.load('@deepseek-ai/dsh-session-projection');
+    await f.native.plugin(projections.default);
+  }
   await f.native.plugin(module.default);
   const ctx={sessionController:{},sessionQuery:f.native.sessionQuery};
   const view=await inspectSession(ctx,'query-fixture');assert.equal(view.meta.id,'query-fixture');assert.deepEqual(view.events,[]);
